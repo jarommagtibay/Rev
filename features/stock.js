@@ -5,7 +5,10 @@
 const fs = require('fs');
 const path = require('path');
 const {
+  ActionRowBuilder,
   AttachmentBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   EmbedBuilder,
   SlashCommandBuilder,
 } = require('discord.js');
@@ -20,19 +23,37 @@ const {
 } = require('../config');
 const client = require('../core/client');
 const M = require('../messages');
-const { data, saveData, formatPrice, getLowStockThreshold } = require('../core/data');
+const { data, saveData, formatPrice, formatPeso, getLowStockThreshold, upsertGiftCard } = require('../core/data');
 const { EPHEMERAL, isStaff, fill } = require('../core/helpers');
 const { availableStock, reservedStock } = require('../core/queue');
 
 const commands = [
   new SlashCommandBuilder()
     .setName(M.commandNames.setup)
-    .setDescription('Staff only: set the Robux stock and price per 100 Robux')
+    .setDescription('Staff only: set Robux stock/rate or add & price a Roblox Gift Card item')
     .addIntegerOption((o) =>
       o.setName('stock').setDescription('Robux currently in stock').setMinValue(0)
     )
     .addNumberOption((o) =>
       o.setName('rate').setDescription('Price per 100 Robux').setMinValue(0)
+    )
+    .addStringOption((o) =>
+      o
+        .setName('item')
+        .setDescription('Add/update a Roblox Gift Card item name (e.g. $10 Roblox Gift Card)')
+        .setMaxLength(80)
+    )
+    .addNumberOption((o) =>
+      o
+        .setName('item_price')
+        .setDescription(`Price in ${CURRENCY} for the Roblox Gift Card item`)
+        .setMinValue(1)
+    )
+    .addStringOption((o) =>
+      o
+        .setName('item_note')
+        .setDescription('Optional note/description for the gift card item')
+        .setMaxLength(90)
     ),
   new SlashCommandBuilder()
     .setName(M.commandNames.stock)
@@ -52,35 +73,78 @@ async function runSetup(interaction) {
 
   const stock = interaction.options.getInteger('stock');
   const rate = interaction.options.getNumber('rate');
+  const itemName = interaction.options.getString('item');
+  const itemPrice = interaction.options.getNumber('item_price');
+  const itemNote = interaction.options.getString('item_note');
 
-  if (stock === null && rate === null) {
+  if ((itemName !== null && itemPrice === null) || (itemName === null && itemPrice !== null)) {
     return interaction.reply({
-      content: `Give at least one value, e.g. \`/${M.commandNames.setup} stock:5000 rate:35\`.\nCurrent: **${data.stock.toLocaleString()}** Robux in stock, **${CURRENCY}${data.rate}** per 100 Robux.`,
+      content: '⚠️ To add or price a Roblox Gift Card item in `/setup`, provide **both** `item` and `item_price` (or use `/giftcard add`).',
+      flags: EPHEMERAL,
+    });
+  }
+
+  if (stock === null && rate === null && itemName === null) {
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('gc_btn_add')
+        .setLabel('Add Gift Card Item (Window)')
+        .setEmoji('🎁')
+        .setStyle(ButtonStyle.Danger)
+    );
+    return interaction.reply({
+      content:
+        `Give at least one value, e.g. \`/${M.commandNames.setup} stock:5000 rate:35\` or click **Add Gift Card Item (Window)** below to open the popup window with picture upload!\n` +
+        `Current: **${data.stock.toLocaleString()}** Robux in stock, **${CURRENCY}${data.rate}** per 100 Robux.`,
+      components: [row],
       flags: EPHEMERAL,
     });
   }
 
   await interaction.deferReply({ flags: EPHEMERAL });
 
-  if (stock !== null) data.stock = stock;
-  if (rate !== null) data.rate = rate;
-  saveData();
+  const lines = [];
+  if (stock !== null) {
+    data.stock = stock;
+    lines.push(`Stock: **${data.stock.toLocaleString()}** Robux`);
+  }
+  if (rate !== null) {
+    data.rate = rate;
+    lines.push(`Rate: **${CURRENCY}${data.rate}** per 100 Robux`);
+  }
+
+  let giftCardNote = '';
+  if (itemName !== null && itemPrice !== null) {
+    const res = upsertGiftCard({
+      name: itemName,
+      price: itemPrice,
+      description: itemNote !== null ? itemNote : undefined,
+    });
+    if (res) {
+      giftCardNote = `\n🎁 ${res.created ? 'Added' : 'Updated'} Gift Card: **${res.item.name}** — **${formatPeso(res.item.price)}**`;
+    }
+  } else {
+    saveData();
+  }
+
+  if (stock !== null || rate !== null) saveData();
 
   // Stock alerts: auto-close at 0 or warn if below threshold
-  checkStockAlerts(data.stock).catch(() => {});
+  if (stock !== null) {
+    checkStockAlerts(data.stock).catch(() => {});
+  }
 
   // New stock or rate -> update the stock board in the stock channel right away
   let note = '';
-  if (STOCK_CHANNEL_ID) {
+  if (STOCK_CHANNEL_ID && (stock !== null || rate !== null)) {
     const posted = await postStockBoard();
     note = posted
       ? '\n📢 The stock board in the stock channel was updated.'
       : '\n⚠️ I could not post in the stock channel. Check STOCK_CHANNEL_ID and my permissions there.';
   }
 
-  return interaction.editReply(
-    `Updated.\nStock: **${data.stock.toLocaleString()}** Robux\nRate: **${CURRENCY}${data.rate}** per 100 Robux${note}`
-  );
+  const summary = lines.length > 0 ? lines.join('\n') : '';
+  return interaction.editReply(`Updated.\n${summary}${giftCardNote}${note}`.trim());
 }
 
 // Simple stock embed for the private /stock

@@ -94,7 +94,7 @@ async function runCopilot(interaction) {
   let isPaidFlag = false;
   let orderId = (entry && entry.orderId) || 'REV-XXXX';
   const productText = entry
-    ? entry.type === 'game'
+    ? entry.type === 'game' || entry.type === 'giftcard'
       ? `${entry.label} (${entry.gameName})`
       : `${(entry.amount || 0).toLocaleString()} Robux (${entry.username || '-'})`
     : channel.name;

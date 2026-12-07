@@ -5,6 +5,7 @@ const { CURRENCY } = require('../config');
 
 const DATA_FILE = path.join(__dirname, '..', 'data.json');
 const TEMP_FILE = DATA_FILE + '.tmp';
+const GIFTCARD_IMG_DIR = path.join(__dirname, '..', 'giftcard-images');
 
 function loadData() {
   try {
@@ -36,6 +37,7 @@ function loadData() {
       lowStockThreshold: typeof d.lowStockThreshold === 'number' ? d.lowStockThreshold : null,
       transcriptIndex: Array.isArray(d.transcriptIndex) ? d.transcriptIndex : [],
       aiLearning: d.aiLearning && typeof d.aiLearning === 'object' ? d.aiLearning : { providers: {} },
+      giftCards: Array.isArray(d.giftCards) ? d.giftCards : [],
     };
   } catch (err) {
     // If data.json exists but is broken, keep a copy so it is not overwritten and lost
@@ -74,6 +76,7 @@ function loadData() {
       lowStockThreshold: null,
       transcriptIndex: [],
       aiLearning: { providers: {} },
+      giftCards: [],
     };
   }
 }
@@ -261,6 +264,125 @@ function shouldEscalateProviderToVision(provider) {
   return stat.failures / stat.total >= 0.35;
 }
 
+// ---------- Roblox Gift Card / Custom Items Catalog ----------
+function ensureGiftCards() {
+  if (!Array.isArray(data.giftCards)) data.giftCards = [];
+  return data.giftCards;
+}
+
+function getGiftCards(onlyAvailable = false) {
+  const list = ensureGiftCards();
+  if (!onlyAvailable) return list;
+  return list.filter((g) => g.active !== false && (g.stock == null || Number(g.stock) > 0));
+}
+
+function findGiftCard(queryOrId) {
+  const q = String(queryOrId || '').trim();
+  if (!q) return null;
+  const lower = q.toLowerCase();
+  const list = ensureGiftCards();
+  return (
+    list.find((g) => g.id === q) ||
+    list.find((g) => String(g.name || '').trim().toLowerCase() === lower) ||
+    null
+  );
+}
+
+function upsertGiftCard({ id, name, price, description, stock, imageFile } = {}) {
+  const cleanName = String(name || '').trim();
+  const numPrice = Number(price);
+  if (!cleanName || isNaN(numPrice) || numPrice <= 0) return null;
+
+  const list = ensureGiftCards();
+  const existing = (id && findGiftCard(id)) || findGiftCard(cleanName);
+  const parsedStock =
+    stock === undefined
+      ? undefined
+      : stock === null || Number(stock) < 0
+      ? null
+      : Math.floor(Number(stock));
+
+  if (existing) {
+    existing.name = cleanName;
+    existing.price = Math.round(numPrice * 100) / 100;
+    if (description !== undefined) existing.description = String(description || '').trim();
+    if (parsedStock !== undefined) existing.stock = parsedStock;
+    if (imageFile !== undefined) {
+      if (existing.imageFile && existing.imageFile !== imageFile) {
+        deleteGiftCardImageFile(existing.imageFile);
+      }
+      existing.imageFile = imageFile || null;
+    }
+    existing.active = true;
+    existing.updatedAt = Date.now();
+    saveData();
+    return { item: existing, created: false };
+  }
+
+  const item = {
+    id: `gc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    name: cleanName,
+    price: Math.round(numPrice * 100) / 100,
+    description: String(description || '').trim(),
+    stock: parsedStock === undefined ? null : parsedStock,
+    imageFile: imageFile || null,
+    active: true,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  list.push(item);
+  saveData();
+  return { item, created: true };
+}
+
+function getGiftCardImagePath(imageFile) {
+  if (!imageFile) return null;
+  const full = path.join(GIFTCARD_IMG_DIR, path.basename(imageFile));
+  return fs.existsSync(full) ? full : null;
+}
+
+function saveGiftCardImageFile(itemIdOrPrefix, buffer, ext = '.png') {
+  if (!buffer || !Buffer.isBuffer(buffer)) return null;
+  if (!fs.existsSync(GIFTCARD_IMG_DIR)) {
+    fs.mkdirSync(GIFTCARD_IMG_DIR, { recursive: true });
+  }
+  const safeExt = /^\.(png|jpe?g|webp|gif)$/i.test(ext) ? ext.toLowerCase() : '.png';
+  const safePrefix = String(itemIdOrPrefix || 'gc').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'gc';
+  const fileName = `${safePrefix}-${Date.now().toString(36)}${safeExt}`;
+  fs.writeFileSync(path.join(GIFTCARD_IMG_DIR, fileName), buffer);
+  return fileName;
+}
+
+function deleteGiftCardImageFile(imageFile) {
+  if (!imageFile) return;
+  try {
+    const full = path.join(GIFTCARD_IMG_DIR, path.basename(imageFile));
+    if (fs.existsSync(full)) fs.unlinkSync(full);
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+function removeGiftCard(queryOrId) {
+  const target = findGiftCard(queryOrId);
+  if (!target) return null;
+  if (target.imageFile) deleteGiftCardImageFile(target.imageFile);
+  data.giftCards = ensureGiftCards().filter((g) => g.id !== target.id);
+  saveData();
+  return target;
+}
+
+function deductGiftCardStock(entry) {
+  if (!entry || entry.type !== 'giftcard' || entry._stockDeducted) return;
+  const item = findGiftCard(entry.itemId || entry.label);
+  entry._stockDeducted = true;
+  if (item && item.stock != null && Number(item.stock) > 0) {
+    item.stock = Math.max(0, Number(item.stock) - 1);
+    item.updatedAt = Date.now();
+  }
+  saveData();
+}
+
 module.exports = {
   data,
   saveData,
@@ -280,4 +402,11 @@ module.exports = {
   recordRating,
   recordOcrOutcome,
   shouldEscalateProviderToVision,
+  getGiftCards,
+  findGiftCard,
+  upsertGiftCard,
+  removeGiftCard,
+  deductGiftCardStock,
+  getGiftCardImagePath,
+  saveGiftCardImageFile,
 };

@@ -2,7 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const { AttachmentBuilder, EmbedBuilder, SlashCommandBuilder } = require('discord.js');
-const { COLOR, CURRENCY, QR_FILES, QR_NAMES, QR_DETAILS } = require('../config');
+const { COLOR, CURRENCY, QR_FILES, QR_NAMES, QR_LABELS, QR_DETAILS } = require('../config');
 const M = require('../messages');
 const { data, saveData, formatPeso, orderPriceText, recordOcrOutcome } = require('../core/data');
 const { EPHEMERAL, isStaff } = require('../core/helpers');
@@ -87,7 +87,7 @@ async function payButton(interaction) {
 
   const entry = data.queue.find((e) => e.channelId === interaction.channel.id);
   let amountLine = '';
-  if (entry && entry.type === 'game') {
+  if (entry && (entry.type === 'game' || entry.type === 'giftcard')) {
     amountLine = `Pay\n## ${formatPeso(entry.price)}\nfor **${entry.label}** (${entry.gameName})\n\n`;
   } else if (entry) {
     amountLine = `Pay\n## ${orderPriceText(entry)}\nfor **${entry.amount.toLocaleString()} Robux**\n\n`;
@@ -98,9 +98,10 @@ async function payButton(interaction) {
   const copyLine = details
     ? `\n\n📱 **Account / GCash (tap to copy on mobile):**\n\`\`\`\n${details}\n\`\`\``
     : '';
+  const payTitle = (QR_LABELS && QR_LABELS[key]) || `Pay to ${QR_NAMES[key]}`;
 
   const qrEmbed = new EmbedBuilder()
-    .setTitle(`💳  Pay to ${QR_NAMES[key]}`)
+    .setTitle(`💳  ${payTitle}`)
     .setColor(COLOR)
     .setDescription(`${amountLine}Send your receipt in this ticket.\n> 🧾  **No receipt = no process!**${copyLine}`)
     .setImage(`attachment://${qrName}`);
@@ -148,7 +149,9 @@ async function runCheckReceipt(interaction) {
     : '*No amount detected*';
   const dupText = scanned.isDuplicate
     ? '🚨 **DUPLICATE RECEIPT WARNING**'
-    : '✅ **Unique Receipt** (First time seen)';
+    : scanned.refNo
+    ? '✅ **Unique Reference Number** (First time seen)'
+    : '⚠️ **Unique File — Ref No Not Detected** (Verify Ref No manually)';
 
   const paymentsList =
     entry && Array.isArray(entry.payments) && entry.payments.length > 0

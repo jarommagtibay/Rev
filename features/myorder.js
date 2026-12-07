@@ -45,8 +45,8 @@ async function showMyOrder(interaction) {
     .setTimestamp();
 
   for (const entry of userOrders) {
-    const isGame = entry.type === 'game';
-    const item = isGame ? `${entry.label} (${entry.gameName})` : `${entry.amount.toLocaleString()} Robux`;
+    const isPackage = entry.type === 'game' || entry.type === 'giftcard';
+    const item = isPackage ? `${entry.label} (${entry.gameName})` : `${entry.amount.toLocaleString()} Robux`;
     const price = orderPriceText(entry);
     const channelLink = `<#${entry.channelId}>`;
 

@@ -3,7 +3,7 @@
 // Supports Gemini Vision (GEMINI_API_KEY) and OpenAI Vision (OPENAI_API_KEY) via native fetch.
 const { GEMINI_API_KEY, OPENAI_API_KEY, VISION_MODE } = require('../config');
 
-const VISION_PROMPT = `You are a strict payment receipt parser for a Philippine digital shop (GCash, Maya, GoTyme, SeaBank, BPI, BDO, UnionBank, InstaPay).
+const VISION_PROMPT = `You are a strict payment receipt parser for a Philippine digital shop (GCash, Maya, GoTyme Bank, SeaBank / MariBank, BPI, BDO, UnionBank, Metrobank, LandBank, RCBC, Security Bank, ChinaBank, PNB, EastWest, CIMB, Tonik, Coins.ph, ShopeePay, GrabPay, PalawanPay, InstaPay, PESONet).
 Inspect this image carefully and return ONLY a valid JSON object (no markdown, no explanation) with this exact schema:
 {
   "isReceipt": boolean,
@@ -19,12 +19,12 @@ Inspect this image carefully and return ONLY a valid JSON object (no markdown, n
 Rules:
 - "isReceipt": true if this is a payment/transfer receipt, bank transfer confirmation, or failed transfer screen; false for avatars, memes, chat screenshots, or unrelated images.
 - "isFailed": true ONLY if the screenshot clearly shows a failed, declined, cancelled, or "Unable to send money" transaction.
-- "provider": exact bank/e-wallet name (e.g. "GCash", "Maya", "GoTyme Bank", "SeaBank", "BPI", "BDO Pay / Online", "UnionBank", "InstaPay", or "E-Wallet / Bank").
+- "provider": exact bank/e-wallet name (e.g. "GCash", "Maya", "GoTyme Bank", "SeaBank / MariBank", "BPI", "BDO Pay / Online", "UnionBank", "Metrobank", "LandBank", "RCBC", "Security Bank", "ChinaBank", "PNB", "EastWest Bank", "CIMB Bank", "Tonik", "Coins.ph", "ShopeePay", "GrabPay", "PalawanPay", "InstaPay", "PESONet", or "E-Wallet / Bank").
 - "amount": the main transferred/paid amount in PHP as a plain number (e.g. 250.5), excluding transaction fees if shown separately, or null if unreadable.
-- "refNo": exact reference / transaction number string, or null if not visible.
+- "refNo": exact unique transaction reference / confirmation / trace / transaction number string shown on the receipt, or null if not visible. Do NOT return placeholder words like "Unknown" or "N/A".
 - "recipientName": receiver name/account shown on the receipt, or null if not visible.
 - "dateTime": date & time shown on the receipt, or null if not visible.
-- "visualTamperFlags": array of short strings ONLY if you see clear visual signs of editing (e.g. "mismatched font on amount", "misaligned decimal", "blurry patch behind reference number"). Leave [] if it looks like a normal screenshot.`;
+- "visualTamperFlags": array of short strings ONLY if you see unmistakable signs of manual photo editing (e.g. "pasted rectangular patch behind amount", "smudged/erased background behind reference number", "misaligned digits on the same line", "overlapping text"). Note: normal banking apps naturally use large bold fonts for the amount and smaller fonts for details, and normal Discord compression may soften edges — leave [] if it looks like a normal screenshot.`;
 
 function isVisionAvailable() {
   if (VISION_MODE === 'off') return false;

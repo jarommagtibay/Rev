@@ -13,6 +13,7 @@ data.json.broken
 giveaways.json
 giveaways.json.tmp
 
-# Payment QR pictures
+# Payment QR pictures & uploaded gift card images
 payment-qr-*.png
 payment-qr-*.jpg
+giftcard-images/

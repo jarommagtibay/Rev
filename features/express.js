@@ -76,10 +76,10 @@ async function handleUpgradeExpress(interaction) {
     saveData();
 
     const itemLabel =
-      entry.type === 'game'
+      entry.type === 'game' || entry.type === 'giftcard'
         ? `${entry.gameName}  •  ${entry.label}`
         : `${(entry.amount || 0).toLocaleString()} Robux`;
-    const icon = entry.type === 'game' ? '🎮' : '💎';
+    const icon = entry.type === 'giftcard' ? '🎁' : entry.type === 'game' ? '🎮' : '💎';
     embed.setDescription(orderHeadline(itemLabel, formatPeso(newPrice), icon));
 
     const fields = [...(embed.data.fields || [])];

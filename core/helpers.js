@@ -180,7 +180,7 @@ function parseOrderAmount(robuxRaw, priceRaw) {
 
 // Short text for a queue entry: "1,000 Robux" or "Mobile Legends - 112 Diamonds"
 function orderLabel(entry) {
-  if (entry.type === 'game') return `${entry.gameName} - ${entry.label}`;
+  if (entry.type === 'game' || entry.type === 'giftcard') return `${entry.gameName} - ${entry.label}`;
   return `${entry.amount.toLocaleString()} Robux`;
 }
 

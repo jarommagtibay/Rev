@@ -35,7 +35,7 @@ async function sendCustomerDmReceipt(channel, closedByUser) {
 
     const entry = data.queue.find((e) => e.channelId === channel.id);
     let orderLine = 'Thank you for shopping with Revéux!';
-    if (entry && entry.type === 'game') {
+    if (entry && (entry.type === 'game' || entry.type === 'giftcard')) {
       orderLine = `**Product:** ${entry.label} (${entry.gameName})\n**Price:** ${formatPeso(entry.price)}`;
     } else if (entry) {
       orderLine = `**Product:** ${entry.amount.toLocaleString()} Robux\n**Price:** ${orderPriceText(entry)}`;
@@ -69,8 +69,8 @@ async function sendCustomerDmReceipt(channel, closedByUser) {
         customerName: customer.username,
         customerId: customer.id,
         customerAvatar: customer.displayAvatarURL({ extension: 'png', size: 128 }),
-        productName: entry ? (entry.type === 'game' ? `${entry.label} (${entry.gameName})` : `${entry.amount.toLocaleString()} Robux`) : 'Gaming Top-Up',
-        priceText: entry ? (entry.type === 'game' ? formatPeso(entry.price) : orderPriceText(entry)) : '₱0.00',
+        productName: entry ? ((entry.type === 'game' || entry.type === 'giftcard') ? `${entry.label} (${entry.gameName})` : `${entry.amount.toLocaleString()} Robux`) : 'Gaming Top-Up',
+        priceText: entry ? ((entry.type === 'game' || entry.type === 'giftcard') ? formatPeso(entry.price) : orderPriceText(entry)) : '₱0.00',
         accountInfo: entry ? (entry.name || entry.username || '-') : '-',
         gameName: entry ? (entry.gameName || 'Roblox') : 'Roblox',
         staffName: closedByUser.username,

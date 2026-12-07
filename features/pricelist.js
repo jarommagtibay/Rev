@@ -9,7 +9,7 @@ const {
 const { CURRENCY, COLOR } = require('../config');
 const M = require('../messages');
 const { GAMES } = require('../catalog');
-const { data, formatPrice, formatPeso } = require('../core/data');
+const { data, formatPrice, formatPeso, getGiftCards } = require('../core/data');
 const { EPHEMERAL, isStaff } = require('../core/helpers');
 
 const COMMAND_NAME = (M.commandNames && M.commandNames.prices) || 'prices';
@@ -26,6 +26,7 @@ const commands = [
         .addChoices(
           { name: 'All Products', value: 'all' },
           { name: 'Roblox (Robux)', value: 'robux' },
+          { name: 'Roblox Gift Card', value: 'giftcard' },
           { name: 'Mobile Legends', value: 'ml' },
           { name: 'Honor of Kings', value: 'hok' },
           { name: 'Call of Duty Mobile', value: 'codm' }
@@ -46,6 +47,7 @@ function buildPriceMenu(selected = 'all') {
     .addOptions(
       { label: 'All Products', value: 'all', emoji: '🏷️', default: selected === 'all' },
       { label: 'Roblox (Robux)', value: 'robux', emoji: '💎', default: selected === 'robux' },
+      { label: 'Roblox Gift Card', value: 'giftcard', emoji: '🎁', default: selected === 'giftcard' },
       { label: 'Mobile Legends', value: 'ml', emoji: '🎮', default: selected === 'ml' },
       { label: 'Honor of Kings', value: 'hok', emoji: '👑', default: selected === 'hok' },
       { label: 'Call of Duty Mobile', value: 'codm', emoji: '🎯', default: selected === 'codm' }
@@ -79,6 +81,25 @@ function buildPriceEmbed(category = 'all') {
     embed.setFooter({
       text: `⭐ ${(data.totalOrders || 0).toLocaleString()} Orders Done • ${(data.totalVouches || 0).toLocaleString()} Vouches • Reveux`,
     });
+    return embed;
+  }
+
+  if (category === 'giftcard') {
+    const items = getGiftCards(true);
+    embed.setTitle('🎁  Roblox Gift Card Price List');
+    embed.setDescription(
+      items.length > 0
+        ? 'Available Roblox Gift Card items and prices:'
+        : 'No Roblox Gift Card items are currently available. Check back soon!'
+    );
+    if (items.length > 0) {
+      const lines = items.map((item) => {
+        const stockNote = item.stock != null ? ` *(${item.stock} left)*` : '';
+        return `\`${item.name.padEnd(22)}\`  →  **${formatPeso(item.price)}**${stockNote}`;
+      });
+      embed.addFields({ name: 'Available Items', value: lines.join('\n') });
+    }
+    embed.setFooter({ text: 'Open a ticket in the buy channel to order • Roblox Gift Card' });
     return embed;
   }
 
@@ -120,6 +141,16 @@ function buildPriceEmbed(category = 'all') {
     name: `💎  Robux (Rate: ${CURRENCY}${data.rate} / 100 R$)`,
     value: `${sampleRobux}\n*Use \`/calc\` for any amount!*`,
   });
+
+  // 1b. Roblox Gift Cards section (if any configured)
+  const giftCards = getGiftCards(true);
+  if (giftCards.length > 0) {
+    const gcLines = giftCards.map((item) => `\`${item.name}\` → **${formatPeso(item.price)}**`);
+    embed.addFields({
+      name: '🎁  Roblox Gift Cards',
+      value: gcLines.join('\n'),
+    });
+  }
 
   // 2. Games sections
   for (const [key, game] of Object.entries(GAMES)) {

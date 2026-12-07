@@ -53,11 +53,24 @@ const SHOP_IMAGES = {
 const PAYEES = [
   { key: 'hixsly', name: 'Hixsly', qrFile: 'payment-qr-hixsly.png', details: process.env.PAYMENT_HIXSLY },
   { key: 'ysha', name: 'Ysha', qrFile: 'payment-qr-ysha.png', details: process.env.PAYMENT_YSHA },
-].map((p) => ({ ...p, qrFile: path.join(ROOT, p.qrFile), details: p.details || '' }));
+  {
+    key: 'giyu',
+    name: 'Giyu',
+    buttonLabel: 'Pay with Giyu',
+    qrFile: 'payment-qr-giyu.jpg',
+    details: process.env.PAYMENT_GIYU,
+  },
+].map((p) => ({
+  ...p,
+  buttonLabel: p.buttonLabel || `Pay to ${p.name}`,
+  qrFile: path.join(ROOT, p.qrFile),
+  details: p.details || '',
+}));
 
 // Lookups by key (used by the payment buttons)
 const QR_FILES = Object.fromEntries(PAYEES.map((p) => [p.key, p.qrFile]));
 const QR_NAMES = Object.fromEntries(PAYEES.map((p) => [p.key, p.name]));
+const QR_LABELS = Object.fromEntries(PAYEES.map((p) => [p.key, p.buttonLabel]));
 const QR_DETAILS = Object.fromEntries(PAYEES.map((p) => [p.key, p.details]));
 
 // Sticker images shown in the ticket (upload them next to index.js)
@@ -100,6 +113,7 @@ module.exports = {
   PAYEES,
   QR_FILES,
   QR_NAMES,
+  QR_LABELS,
   QR_DETAILS,
   STICKERS,
   SHOP_CLOSED_TEXT,

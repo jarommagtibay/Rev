@@ -142,7 +142,7 @@ function removeFromQueue(channelId) {
 
 function reservedStock(excludeChannelId = null) {
   return data.queue
-    .filter((e) => e.type !== 'game' && !e.onHold && e.channelId !== excludeChannelId)
+    .filter((e) => e.type !== 'game' && e.type !== 'giftcard' && !e.onHold && e.channelId !== excludeChannelId)
     .reduce((sum, e) => sum + (e.amount || 0), 0);
 }
 

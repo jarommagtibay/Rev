@@ -418,7 +418,7 @@ async function sendPaymentMessage(channel, priceText, itemText) {
     const buttons = PAYEES.map((p) =>
       new ButtonBuilder()
         .setCustomId(`pay_${p.key}`)
-        .setLabel(`Pay to ${p.name}`)
+        .setLabel(p.buttonLabel || `Pay to ${p.name}`)
         .setStyle(ButtonStyle.Danger)
     );
     const rows = [];

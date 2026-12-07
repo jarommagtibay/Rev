@@ -9,7 +9,7 @@ const {
   ModalBuilder,
 } = require('discord.js');
 const { COLOR } = require('../config');
-const { data, saveData, formatPrice, formatPeso, recordStaffAction, recordCompletionDuration, recordCompletedOrder, recordOcrOutcome } = require('./data');
+const { data, saveData, formatPrice, formatPeso, recordStaffAction, recordCompletionDuration, recordCompletedOrder, recordOcrOutcome, deductGiftCardStock } = require('./data');
 const M = require('../messages');
 const {
   EPHEMERAL,
@@ -168,6 +168,7 @@ async function markSentUnlocked(message, channel, guild, user, proof) {
 
   if (robux) data.stock -= amount;
   if (entry) {
+    if (entry.type === 'giftcard') deductGiftCardStock(entry);
     entry.sentAt = Date.now();
     if (entry.paidAt) {
       const durationMins = (entry.sentAt - entry.paidAt) / (1000 * 60);
@@ -298,7 +299,7 @@ async function showSentModal(interaction) {
     });
   }
 
-  if (entry.type !== 'game' && entry.amount > data.stock) {
+  if (entry.type !== 'game' && entry.type !== 'giftcard' && entry.amount > data.stock) {
     return interaction.reply({
       content: `Not enough stock to send this order. Stock is **${data.stock.toLocaleString()}**, order needs **${entry.amount.toLocaleString()}**. Update it with \`/${M.commandNames.setup}\`.`,
       flags: EPHEMERAL,

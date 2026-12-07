@@ -22,19 +22,93 @@ try {
   // @napi-rs/canvas not available; skip dark-mode preprocessing
 }
 
+const NON_REF_WORDS = new Set([
+  'TRANSACTION',
+  'SUCCESSFUL',
+  'COMPLETED',
+  'CONFIRMED',
+  'REFERENCE',
+  'INSTAPAY',
+  'PESONET',
+  'TRANSFER',
+  'EXPRESS',
+  'PAYMENT',
+  'RECEIVED',
+  'RECEIPT',
+  'DETAILS',
+  'DOWNLOAD',
+  'SHARE',
+  'UNKNOWN',
+  'NOTVISIBLE',
+  'NONE',
+  'NULL',
+  'UNAVAILABLE',
+  'PENDING',
+  'FAILED',
+  'PROCESSING',
+  'RECIPIENT',
+  'ACCOUNT',
+  'NUMBER',
+  'AMOUNT',
+  'TOTAL',
+  'GCASH',
+  'MAYA',
+  'PAYMAYA',
+  'SEABANK',
+  'MARIBANK',
+  'GOTYME',
+  'UNIONBANK',
+  'METROBANK',
+  'LANDBANK',
+  'CHINABANK',
+  'SECURITYBANK',
+  'EASTWEST',
+  'SHOPEEPAY',
+  'GRABPAY',
+  'PALAWANPAY',
+]);
+
 /**
  * Normalizes a reference number for reliable duplicate comparison across formatting differences
  * (e.g. "1047 553 476926" == "1047553476926" == "1047-553-476926").
- * Returns null if too short (< 6 chars) to be a unique transaction reference.
+ * Returns null if invalid, a masked value, a mobile number, an order ID, or plain label words.
  */
 function normalizeRefNumber(refNo) {
   if (!refNo || typeof refNo !== 'string') return null;
-  const norm = refNo.replace(/[\s\-_.:#]/g, '').toUpperCase().trim();
-  return norm.length >= 6 ? norm : null;
+  const trimmed = refNo.trim();
+  if (!trimmed || /[*]|X{4,}/i.test(trimmed)) return null;
+
+  const norm = trimmed.replace(/[\s\-_.:#/+]/g, '').toUpperCase().trim();
+  if (norm.length < 6 || norm.length > 40) return null;
+  if (NON_REF_WORDS.has(norm)) return null;
+
+  // Reject shop's own order IDs (e.g. REV-1001)
+  if (/^REV\d+$/.test(norm)) return null;
+
+  // Reject Philippine mobile numbers (09XXXXXXXXX or 639XXXXXXXXX)
+  if (/^(?:09|639)\d{9}$/.test(norm)) return null;
+
+  // Reject month+year/day date strings (e.g. "Dec 2026", "December 07 2026")
+  if (/^(?:JAN(?:UARY)?|FEB(?:RUARY)?|MAR(?:CH)?|APR(?:IL)?|MAY|JUNE?|JULY?|AUG(?:UST)?|SEP(?:T(?:EMBER)?)?|OCT(?:OBER)?|NOV(?:EMBER)?|DEC(?:EMBER)?)\d{2,8}$/.test(norm)) {
+    return null;
+  }
+
+  // Reject all-identical repeating characters (e.g. 00000000)
+  if (/^([A-Z0-9])\1+$/.test(norm)) return null;
+
+  // Real bank/e-wallet reference numbers always contain digits (at least 2, or >= 4 for short codes)
+  const digitCount = (norm.match(/\d/g) || []).length;
+  if (digitCount < 2) return null;
+  if (norm.length < 8 && digitCount < 4) return null;
+
+  return norm;
 }
 
+const REF_LABEL_PATTERN =
+  '(?:(?:instapay|pesonet|bank|order|e-?wallet)\\s*)?(?:ref(?:erence)?|trans(?:action)?|confirmation|trace|approval|sequence|seq|control|transfer)\\.?\\s*(?:no\\.?|num(?:ber)?|id|code|ref\\.?)?';
+
 /**
- * Extracts a GCash, Maya, BDO or Bank Reference Number from raw OCR text.
+ * Extracts a GCash, Maya, SeaBank, GoTyme, BDO, BPI, UnionBank, or other bank Reference Number from raw OCR text.
  * @param {string} text
  * @returns {string|null}
  */
@@ -44,57 +118,67 @@ function findReferenceNumber(text) {
   // Clean OCR noise while preserving numbers and dashes
   const clean = text.replace(/[\r\n]+/g, ' ');
 
-  // 1. Explicit labeled numeric reference:
-  // e.g. "Ref No. 1047 553 476926", "Ref. No: 1002 8492 1038", "Reference No. 1047 553 476926"
-  const labeledNumeric = clean.match(
-    /(?:ref(?:erence)?\.?\s*(?:no\.?|id|number)?[:.\s]+)((?:\d[\s-]?){9,15}\d)\b/i
+  // 1. Explicit labeled numeric reference across banks/wallets:
+  // e.g. "Ref No. 1047 553 476926", "Transaction No. 2026120710029384756123", "Confirmation No. 12345678"
+  const labeledNumericRegex = new RegExp(
+    `${REF_LABEL_PATTERN}[:.\\s#-]+((?:\\d[\\s-]?){7,27}\\d)\\b`,
+    'gi'
   );
-  if (labeledNumeric) {
-    const raw = labeledNumeric[1].trim();
+  for (const m of clean.matchAll(labeledNumericRegex)) {
+    const raw = m[1].trim().replace(/\s+/g, ' ');
     const digits = raw.replace(/[\s-]/g, '');
-    if (digits.length >= 10 && digits.length <= 16) {
-      return raw.replace(/\s+/g, ' ');
+    if (digits.length >= 8 && digits.length <= 28 && normalizeRefNumber(raw)) {
+      return raw;
     }
   }
 
-  // 2. Bank prefix reference: BN-YYYYMMDD-XXXXXXXX (BDO), UB-..., BPI-...
-  const bankPrefix = clean.match(/\b([A-Z]{2,4}-\d{6,10}-\d{4,10})\b/i);
-  if (bankPrefix) {
-    return bankPrefix[1].toUpperCase();
+  // 2. Bank prefix reference: BN-YYYYMMDD-XXXXXXXX (BDO), UB-..., BPI-..., GT-..., SB-..., MBTC-...
+  for (const m of clean.matchAll(/\b([A-Z]{2,5}-\d{6,10}-[A-Z0-9]{4,12})\b/gi)) {
+    const candidate = m[1].toUpperCase();
+    if (normalizeRefNumber(candidate)) return candidate;
   }
 
-  // 3. Explicit labeled alphanumeric reference (e.g. BDO, Maya, Bank)
-  const labeledAlpha = clean.match(
-    /(?:ref(?:erence)?\.?\s*(?:no\.?|id|number)?[:.\s]+)([A-Z0-9_-]{8,32})\b/i
+  // 3. UUID reference (used by some Maya / GoTyme / InstaPay receipts)
+  const uuidMatch = clean.match(/\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i);
+  if (uuidMatch) {
+    return uuidMatch[1].toUpperCase();
+  }
+
+  // 4. Explicit labeled alphanumeric reference (Maya, BDO, BPI, GoTyme, UnionBank, SeaBank, etc.)
+  // Supports optional spaces/hyphens inside grouped IDs (e.g. "ABCD 1234 EF56" or "GT2026120712345678")
+  const labeledAlphaRegex = new RegExp(
+    `${REF_LABEL_PATTERN}[:.\\s#-]+([A-Z0-9][A-Z0-9-]{7,35}|[A-Z0-9]{3,6}(?:[\\s-][A-Z0-9]{3,8}){1,4})\\b`,
+    'gi'
   );
-  if (labeledAlpha) {
-    return labeledAlpha[1].trim();
+  for (const m of clean.matchAll(labeledAlphaRegex)) {
+    const raw = m[1].trim().replace(/\s+/g, ' ');
+    if (normalizeRefNumber(raw)) {
+      return raw;
+    }
   }
 
-  // 4. Maya 4-4-4: "ABCD-1234-EF56"
-  const maya = clean.match(/\b([A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4})\b/i);
-  if (maya) {
-    return maya[1].toUpperCase();
+  // 5. Maya / bank 4-4-4 grouped alphanumeric: "ABCD-1234-EF56"
+  for (const m of clean.matchAll(/\b([A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4})\b/gi)) {
+    const candidate = m[1].toUpperCase();
+    if (normalizeRefNumber(candidate)) return candidate;
   }
 
-  // 5. Standalone spaced digits (GCash 12-14 digits):
+  // 6. Standalone spaced digits (GCash 12-14 digits, or other bank spaced 10-24 digits):
   // 13 digits (4-3-6): "1047 553 476926"
   // 12 digits (4-4-4): "1002 8492 1038"
   // 13 digits (4-3-3-3): "1002 849 210 381"
-  const spacedMatch = clean.match(/\b(\d{4}(?:\s+\d{2,7}){2,3})\b/);
-  if (spacedMatch) {
-    const raw = spacedMatch[1].trim();
+  for (const m of clean.matchAll(/\b(\d{4}(?:\s+\d{2,7}){2,4})\b/g)) {
+    const raw = m[1].trim().replace(/\s+/g, ' ');
     const digits = raw.replace(/\s+/g, '');
-    // Ignore 11-digit mobile numbers starting with 09
-    if (digits.length >= 10 && digits.length <= 16 && !(digits.length === 11 && digits.startsWith('09'))) {
-      return raw.replace(/\s+/g, ' ');
+    if (digits.length >= 10 && digits.length <= 24 && normalizeRefNumber(raw)) {
+      return raw;
     }
   }
 
-  // 6. Continuous 12-14 digits starting with standard GCash prefixes (10x or 00x)
-  const continuousDigits = clean.match(/\b(10\d{10,12}|00\d{10,12}|\d{12,14})\b/);
-  if (continuousDigits) {
-    const raw = continuousDigits[1];
+  // 7. Continuous 12-24 digits (GCash, SeaBank, GoTyme, BDO, InstaPay)
+  for (const m of clean.matchAll(/\b(\d{12,24})\b/g)) {
+    const raw = m[1];
+    if (!normalizeRefNumber(raw)) continue;
     if (raw.length === 13) {
       return `${raw.slice(0, 4)} ${raw.slice(4, 7)} ${raw.slice(7)}`;
     } else if (raw.length === 12) {
@@ -267,28 +351,32 @@ async function preprocessForOCR(buffer) {
     }
     const avgLum = lumSum / (sw * sh);
 
-    // Only invert/boost if screenshot is dark-mode
-    if (avgLum >= 115) return buffer;
+    // Dark-mode: invert luminance + boost contrast so white-on-dark text becomes crisp black on white.
+    // Light-mode small screenshots: upscale cleanly so Tesseract reads small gray reference numbers reliably.
+    const isDarkMode = avgLum < 115;
+    if (!isDarkMode && img.width >= 800) return buffer;
 
-    const scale = img.width < 800 ? Math.min(2, 900 / img.width) : 1;
+    const scale = img.width < 800 ? Math.min(2, 950 / img.width) : 1;
     const w = Math.round(img.width * scale);
     const h = Math.round(img.height * scale);
     const canvas = createCanvas(w, h);
     const ctx = canvas.getContext('2d');
     ctx.drawImage(img, 0, 0, w, h);
 
-    const imgData = ctx.getImageData(0, 0, w, h);
-    const d = imgData.data;
-    for (let i = 0; i < d.length; i += 4) {
-      const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-      // Invert luminance + stretch contrast so white text becomes crisp black on white
-      let inv = 255 - lum;
-      inv = Math.max(0, Math.min(255, (inv - 128) * 1.35 + 128));
-      d[i] = inv;
-      d[i + 1] = inv;
-      d[i + 2] = inv;
+    if (isDarkMode) {
+      const imgData = ctx.getImageData(0, 0, w, h);
+      const d = imgData.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+        // Invert luminance + stretch contrast so white text becomes crisp black on white
+        let inv = 255 - lum;
+        inv = Math.max(0, Math.min(255, (inv - 128) * 1.35 + 128));
+        d[i] = inv;
+        d[i + 1] = inv;
+        d[i + 2] = inv;
+      }
+      ctx.putImageData(imgData, 0, 0);
     }
-    ctx.putImageData(imgData, 0, 0);
     return canvas.toBuffer('image/png');
   } catch {
     return buffer;
@@ -322,10 +410,15 @@ const PAYMENT_KEYWORDS = [
   'send money',
   'sent to',
   'transfer to',
+  'fund transfer',
+  'transfer successful',
   'successfully sent',
   'payment details',
   'transaction details',
   'transaction no',
+  'transaction id',
+  'confirmation no',
+  'trace no',
   'reference no',
   'ref no',
   'ref. no',
@@ -339,7 +432,23 @@ const PAYMENT_KEYWORDS = [
   'bpi',
   'unionbank',
   'seabank',
+  'maribank',
   'gotyme',
+  'metrobank',
+  'landbank',
+  'land bank',
+  'rcbc',
+  'diskartech',
+  'security bank',
+  'chinabank',
+  'china bank',
+  'eastwest',
+  'cimb',
+  'tonik',
+  'coins.ph',
+  'shopeepay',
+  'grabpay',
+  'palawanpay',
   'payment received',
   'amount paid',
   'total amount',
@@ -380,12 +489,26 @@ function detectProvider(text) {
   if (!text) return 'E-Wallet / Bank';
   const lower = text.toLowerCase();
   if (lower.includes('bdo')) return 'BDO Pay / Online';
-  if (lower.includes('bpi')) return 'BPI';
+  if (/\bbpi\b|vybe/.test(lower)) return 'BPI';
   if (lower.includes('unionbank')) return 'UnionBank';
-  if (lower.includes('seabank')) return 'SeaBank';
+  if (lower.includes('seabank') || lower.includes('maribank')) return 'SeaBank / MariBank';
   if (lower.includes('gotyme')) return 'GoTyme Bank';
+  if (lower.includes('metrobank')) return 'Metrobank';
+  if (lower.includes('landbank') || lower.includes('land bank')) return 'LandBank';
+  if (lower.includes('rcbc') || lower.includes('diskartech')) return 'RCBC';
+  if (lower.includes('security bank')) return 'Security Bank';
+  if (lower.includes('chinabank') || lower.includes('china bank')) return 'ChinaBank';
+  if (/\bpnb\b|philippine national bank/.test(lower)) return 'PNB';
+  if (lower.includes('eastwest')) return 'EastWest Bank';
+  if (/\bcimb\b/.test(lower)) return 'CIMB Bank';
+  if (/\btonik\b/.test(lower)) return 'Tonik';
+  if (lower.includes('coins.ph')) return 'Coins.ph';
+  if (lower.includes('shopeepay')) return 'ShopeePay';
+  if (lower.includes('grabpay')) return 'GrabPay';
+  if (lower.includes('palawanpay')) return 'PalawanPay';
   if (lower.includes('maya') || lower.includes('paymaya')) return 'Maya';
   if (lower.includes('gcash')) return 'GCash';
+  if (lower.includes('pesonet')) return 'PESONet';
   if (lower.includes('instapay')) return 'InstaPay';
   return 'E-Wallet / Bank';
 }
@@ -479,7 +602,7 @@ async function extractReceiptDetails(imageBuffer, fallbackText = '', attachmentN
       parsedBy = ocrAvailable ? 'OCR + AI Vision' : 'AI Vision';
       if (vision.isReceipt) isReceipt = true;
       if (vision.isFailed) isFailed = true;
-      if (!refNo && vision.refNo) refNo = vision.refNo;
+      if (!refNo && vision.refNo && normalizeRefNumber(vision.refNo)) refNo = vision.refNo;
       if (!amountValue && vision.amountValue) {
         amountValue = vision.amountValue;
         amount = vision.amountFormatted;

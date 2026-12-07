@@ -584,7 +584,7 @@ async function logTicketTranscript(channel, closedByUser) {
     const customerId = getCustomerId(channel);
     const entry = data.queue.find((e) => e.channelId === channel.id);
     let orderInfo = 'N/A';
-    if (entry && entry.type === 'game') {
+    if (entry && (entry.type === 'game' || entry.type === 'giftcard')) {
       orderInfo = `${entry.label} (${entry.gameName}) • ${formatPeso(entry.price)}`;
     } else if (entry) {
       orderInfo = `${entry.amount.toLocaleString()} Robux • ${orderPriceText(entry)}`;

@@ -11,11 +11,7 @@ const { data, saveData } = require('./core/data');
 const { refreshQueue, removeFromQueue } = require('./core/queue');
 const { EPHEMERAL, isStaff } = require('./core/helpers');
 const { extractReceiptDetails, comparePaymentPrice, normalizeRefNumber } = require('./core/receiptScanner');
-const {
-  analyzeReceiptForensics,
-  computePerceptualHash,
-  hammingDistance,
-} = require('./core/receiptForensics');
+const { analyzeReceiptForensics } = require('./core/receiptForensics');
 const { checkUnvouchedInterval } = require('./core/unvouched');
 const { repositionSticky, clearSticky } = require('./core/sticky');
 const { setPaymentProgressField } = require('./core/ticket');
@@ -377,39 +373,29 @@ client.on(Events.MessageCreate, async (message) => {
           }
 
           if (!Array.isArray(data.receiptHashes)) data.receiptHashes = [];
-          const pHash = await computePerceptualHash(buf);
           const normRef = normalizeRefNumber(scanResult.refNo);
 
+          // Duplicate Receipt Fraud Check:
+          // Based on unique Bank/E-Wallet Reference Number (GCash, Maya, SeaBank, GoTyme, BDO, BPI, UnionBank, etc.)
+          // and Exact File Hash (SHA-256). Do NOT use coarse template pHash, which false-positives across same-app UI layouts.
           let matchReason = '';
-          let previous = data.receiptHashes.find(
-            (r) => r.hash === imgHash && r.channelId !== message.channel.id
-          );
-          if (previous) {
-            matchReason = 'Exact File Match (SHA-256)';
-          } else if (normRef) {
-            previous = data.receiptHashes.find(
-              (r) =>
-                r.channelId !== message.channel.id &&
-                (r.normalizedRef || normalizeRefNumber(r.refNo)) === normRef
-            );
+          let previous = null;
+          if (normRef) {
+            previous = data.receiptHashes.find((r) => {
+              if (r.channelId === message.channel.id) return false;
+              const storedRef = normalizeRefNumber(r.refNo) || normalizeRefNumber(r.normalizedRef);
+              return storedRef && storedRef === normRef;
+            });
             if (previous) {
-              matchReason = `Duplicate Reference Number (\`${scanResult.refNo}\` already used in #${previous.channelName || previous.channelId})`;
+              matchReason = `Duplicate Reference Number (\`${scanResult.refNo}\` from ${scanResult.provider || 'Bank/E-Wallet'} already used in #${previous.channelName || previous.channelId})`;
             }
           }
-          if (!previous && pHash) {
-            let bestDist = 99;
-            for (const r of data.receiptHashes) {
-              if (r.channelId !== message.channel.id && r.pHash) {
-                const dist = hammingDistance(pHash, r.pHash);
-                if (dist <= 6 && dist < bestDist) {
-                  bestDist = dist;
-                  previous = r;
-                }
-              }
-            }
+          if (!previous) {
+            previous = data.receiptHashes.find(
+              (r) => r.hash === imgHash && r.channelId !== message.channel.id
+            );
             if (previous) {
-              const simPct = Math.round(((64 - bestDist) / 64) * 100);
-              matchReason = `Visual Perceptual Match (${simPct}% similar, pHash dist ${bestDist}/64 — cropped/re-compressed duplicate)`;
+              matchReason = 'Exact File Match (SHA-256)';
             }
           }
 
@@ -449,6 +435,7 @@ client.on(Events.MessageCreate, async (message) => {
                       .setDescription(
                         `A receipt screenshot that was **previously uploaded in another ticket** was just posted!\n\n` +
                         `• **Detection Method:** ${matchReason}\n` +
+                        `• **Bank / App:** ${scanResult.provider || 'E-Wallet / Bank'}\n` +
                         `• **Current Ticket:** #${message.channel.name} (<#${message.channel.id}>)\n` +
                         `• **Current User:** <@${message.author.id}> (@${message.author.username})\n` +
                         `• **Previously Used In:** #${previous.channelName || previous.channelId}\n` +
@@ -456,7 +443,7 @@ client.on(Events.MessageCreate, async (message) => {
                         `• **Original Upload Date:** ${prevDateText}\n` +
                         `• **Ref No:** ${scanResult.refNo ? `\`${scanResult.refNo}\`` : '*Not detected*'}\n` +
                         `• **Amount:** ${scanResult.amount ? `\`${scanResult.amount}\`` : '*Not detected*'}\n\n` +
-                        `⚠️ **Action Required:** Do NOT process this order until staff manually verifies genuine transaction history in GCash.`
+                        `⚠️ **Action Required:** Do NOT process this order until staff manually verifies genuine transaction history in ${scanResult.provider || 'your bank / e-wallet'}.`
                       )
                       .setThumbnail(imgAttachment.url)
                       .setTimestamp(),
@@ -479,16 +466,17 @@ client.on(Events.MessageCreate, async (message) => {
               ],
             });
           } else {
-            // Save SHA-256 + perceptual pHash + normalized Ref No (avoid duplicate entries in the same ticket)
-            const sameTicketExists = data.receiptHashes.some(
-              (r) =>
-                r.channelId === message.channel.id &&
-                (r.hash === imgHash || (normRef && (r.normalizedRef || normalizeRefNumber(r.refNo)) === normRef))
-            );
+            // Save SHA-256 + normalized Ref No (avoid duplicate entries in the same ticket)
+            const sameTicketExists = data.receiptHashes.some((r) => {
+              if (r.channelId !== message.channel.id) return false;
+              if (r.hash === imgHash) return true;
+              if (!normRef) return false;
+              const storedRef = normalizeRefNumber(r.refNo) || normalizeRefNumber(r.normalizedRef);
+              return storedRef && storedRef === normRef;
+            });
             if (!sameTicketExists) {
               data.receiptHashes.push({
                 hash: imgHash,
-                pHash: pHash || null,
                 normalizedRef: normRef || null,
                 channelId: message.channel.id,
                 channelName: message.channel.name,
@@ -496,6 +484,7 @@ client.on(Events.MessageCreate, async (message) => {
                 username: message.author.username,
                 refNo: scanResult.refNo,
                 amount: scanResult.amount,
+                provider: scanResult.provider || null,
                 timestamp: Date.now(),
               });
               if (data.receiptHashes.length > 5000) {
@@ -527,7 +516,7 @@ client.on(Events.MessageCreate, async (message) => {
               const alreadyCounted = entry.payments.some(
                 (p) =>
                   (p.hash && p.hash === imgHash) ||
-                  (scanResult.refNo && p.refNo && p.refNo === scanResult.refNo)
+                  (normRef && p.refNo && normalizeRefNumber(p.refNo) === normRef)
               );
               if (!alreadyCounted) {
                 entry.payments.push({
@@ -616,6 +605,10 @@ client.on(Events.MessageCreate, async (message) => {
                   embedColor = 0xff9900;
                 }
 
+                const dupCheckText = normRef
+                  ? '✅ **Unique Reference Number** (First time seen)'
+                  : '⚠️ **Unique File — Ref No Not Detected** (Verify Ref No manually)';
+
                 const logEmbed = new EmbedBuilder()
                   .setColor(embedColor)
                   .setTitle(
@@ -637,7 +630,7 @@ client.on(Events.MessageCreate, async (message) => {
                     visionExtraLines +
                     `${comparisonLine}\n` +
                     `• **Tamper Check:** ${forensics.badge}${tamperReasonsText}\n` +
-                    `• **Duplicate Check:** ✅ **Unique Receipt** (First time seen)\n` +
+                    `• **Duplicate Check:** ${dupCheckText}\n` +
                     `• **Customer:** <@${message.author.id}> (\`${message.author.id}\`)\n` +
                     `• **Ticket Channel:** #${message.channel.name} (<#${message.channel.id}>)\n` +
                     `• **Uploaded:** <t:${Math.floor(Date.now() / 1000)}:R>`

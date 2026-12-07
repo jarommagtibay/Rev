@@ -326,7 +326,8 @@ function buildStaffHelpEmbed() {
       {
         name: '🛒  Shop & Stock Management',
         value:
-          `• \`/${c.setup} [stock] [rate]\` — Set Robux stock amount and rate per 100 R$ (updates stock board)\n` +
+          `• \`/${c.setup} [stock] [rate] [item] [item_price]\` — Set Robux stock/rate or open Gift Card setup window\n` +
+          '• `/giftcard <add|edit|price|stock|remove|list>` — Open a popup window to add/edit Roblox Gift Card items, prices & pictures\n' +
           `• \`/${c.shop} <open|close> [reason]\` — Open or close the shop (posts banner & pings ping role)\n` +
           `• \`/${c.publicstock}\` — Post or refresh the live public Robux stock board in \`#stock\`\n` +
           `• \`/${c.buy}\` — Post the main Buy panel with game buttons and Roblox in \`#buy\`\n` +
@@ -354,7 +355,7 @@ function buildStaffHelpEmbed() {
       {
         name: '🔘  Ticket Buttons Quick Guide',
         value:
-          `• **Pay to Hixsly / Ysha:** Sends payee's QR code and 1-tap mobile copyable GCash number\n` +
+          `• **Pay to Hixsly / Ysha / Pay with Giyu:** Sends payee's QR code and 1-tap mobile copyable payment number\n` +
           `• **Copy Info:** Modal popup with account/username/game IDs for 1-tap copy on mobile\n` +
           `• **Hold / Resume:** 1-click red button to pause or resume queue position\n` +
           `• **Upgrade to Express:** Lets buyer/staff bump a normal ticket to Express (+₱15)\n` +

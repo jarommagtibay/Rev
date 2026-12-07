@@ -109,7 +109,8 @@ async function computeELA(buffer) {
     recompCtx.drawImage(recompImg, 0, 0, w, h);
     const recompData = recompCtx.getImageData(0, 0, w, h).data;
 
-    // Compute per-pixel difference + 16x16 block averages
+    // Compute per-pixel luminance difference + 16x16 block averages
+    // (Using luminance instead of raw RGB avoids JPEG 4:2:0 chroma subsampling false spikes on colored bank logos/buttons)
     const blockSize = 16;
     const cols = Math.floor(w / blockSize);
     const rows = Math.floor(h / blockSize);
@@ -128,10 +129,10 @@ async function computeELA(buffer) {
         for (let py = by * blockSize; py < (by + 1) * blockSize; py++) {
           for (let px = bx * blockSize; px < (bx + 1) * blockSize; px++) {
             const idx = (py * w + px) * 4;
-            const dr = Math.abs(origData[idx] - recompData[idx]);
-            const dg = Math.abs(origData[idx + 1] - recompData[idx + 1]);
-            const db = Math.abs(origData[idx + 2] - recompData[idx + 2]);
-            const err = (dr + dg + db) / 3;
+            const lumOrig = 0.299 * origData[idx] + 0.587 * origData[idx + 1] + 0.114 * origData[idx + 2];
+            const lumRecomp =
+              0.299 * recompData[idx] + 0.587 * recompData[idx + 1] + 0.114 * recompData[idx + 2];
+            const err = Math.abs(lumOrig - lumRecomp);
             sumErr += err;
             count++;
 
@@ -155,10 +156,10 @@ async function computeELA(buffer) {
     const p95 = sorted[Math.floor(sorted.length * 0.95)] || medianBlockErr;
     const maxBlockErr = sorted[sorted.length - 1] || 0;
 
-    // Spike ratio: calibrate floor to avoid false positives on crisp PNG text over flat backgrounds
-    const noiseFloor = Math.max(medianBlockErr, 1.1);
+    // Calibrated noise floor avoids false positives on crisp PNG UI text, icons, and QR codes over flat backgrounds
+    const noiseFloor = Math.max(medianBlockErr, 1.5);
     const spikeRatio = Number((p95 / noiseFloor).toFixed(2));
-    const hotThreshold = Math.max(noiseFloor * 3.5, 5.0);
+    const hotThreshold = Math.max(noiseFloor * 4.0, 6.5);
     const hotBlocks = blockErrors.filter((e) => e >= hotThreshold).length;
     const hotBlockPct = Number(((hotBlocks / blockErrors.length) * 100).toFixed(1));
 
@@ -167,6 +168,7 @@ async function computeELA(buffer) {
     return {
       spikeRatio,
       hotBlockPct,
+      hotBlocks,
       maxBlockErr: Number(maxBlockErr.toFixed(2)),
       medianBlockErr: Number(medianBlockErr.toFixed(2)),
       heatmapBuffer,
@@ -206,14 +208,15 @@ async function analyzeReceiptForensics(buffer, filename = 'receipt.png', visualT
   // 2. Error Level Analysis (ELA)
   const ela = await computeELA(buffer);
   if (ela) {
-    // Only flag localized hotspots (very small % of blocks having a sharp compression spike),
-    // because normal full-screen text compression spreads evenly across many blocks.
-    if (ela.spikeRatio >= 5.5 && ela.hotBlockPct > 0 && ela.hotBlockPct <= 18 && ela.maxBlockErr >= 6) {
+    // Only flag localized hotspots (multiple blocks having a sharp luminance compression spike),
+    // because normal full-screen UI text and icons spread evenly across the screenshot.
+    const hotCount = ela.hotBlocks || 0;
+    if (ela.spikeRatio >= 7.0 && hotCount >= 3 && ela.hotBlockPct <= 18 && ela.maxBlockErr >= 9.0) {
       riskScore += 45;
       reasons.push(
         `Strong localized compression anomaly (ELA ${ela.spikeRatio}x spike across ${ela.hotBlockPct}% of image)`
       );
-    } else if (ela.spikeRatio >= 4.0 && ela.hotBlockPct > 0 && ela.hotBlockPct <= 22 && ela.maxBlockErr >= 4.5) {
+    } else if (ela.spikeRatio >= 5.0 && hotCount >= 3 && ela.hotBlockPct <= 22 && ela.maxBlockErr >= 6.5) {
       riskScore += 25;
       reasons.push(
         `Moderate compression anomaly (ELA ${ela.spikeRatio}x spike across ${ela.hotBlockPct}% of image)`

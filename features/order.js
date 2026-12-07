@@ -12,7 +12,18 @@ const { CURRENCY, COLOR } = require('../config');
 const M = require('../messages');
 const { GAMES } = require('../catalog');
 const { generateReceiptCard } = require('../core/receiptCard');
-const { data, saveData, formatPeso, robuxPrice, orderPriceText, recordStaffAction, recordCompletedOrder } = require('../core/data');
+const {
+  data,
+  saveData,
+  formatPeso,
+  robuxPrice,
+  orderPriceText,
+  recordStaffAction,
+  recordCompletedOrder,
+  getGiftCards,
+  findGiftCard,
+  deductGiftCardStock,
+} = require('../core/data');
 const {
   EPHEMERAL,
   isStaff,
@@ -151,6 +162,34 @@ async function showEditModal(interaction) {
     });
   }
 
+  // ----- Roblox Gift Card order: pick from configured gift card items -----
+  if (entry.type === 'giftcard') {
+    const items = getGiftCards(true);
+    if (items.length === 0) {
+      return interaction.reply({
+        content: 'No active Roblox Gift Card items are configured right now. Add items with `/giftcard add`.',
+        flags: EPHEMERAL,
+      });
+    }
+
+    const menu = new StringSelectMenuBuilder()
+      .setCustomId('edit_giftcard_pkg')
+      .setPlaceholder(`Current: ${entry.label}. Choose the new item`)
+      .addOptions(
+        items.slice(0, 25).map((item) => ({
+          label: item.name.slice(0, 100),
+          description: formatPeso(item.price),
+          value: item.id,
+        }))
+      );
+
+    return interaction.reply({
+      content: `**Edit Roblox Gift Card order**\nCurrent: **${entry.label}** for **${formatPeso(entry.price)}**\nChoose the new gift card item.`,
+      components: [new ActionRowBuilder().addComponents(menu)],
+      flags: EPHEMERAL,
+    });
+  }
+
   // ----- Game credits order: package, price and the ID fields -----
   if (entry.type === 'game') {
     const game = GAMES[entry.game];
@@ -221,6 +260,64 @@ async function editOrderButton(interaction) {
   return showEditModal(interaction);
 }
 
+// Shared helper to apply a package/gift card change to the ticket embed, queue entry, and audit log
+async function applyPackageEdit(interaction, entry, { gameName, newLabel, newPrice, itemId = null, icon = '🎮' }) {
+  if (newLabel === entry.label && Number(newPrice) === Number(entry.price)) {
+    return interaction.update({ content: 'Nothing was changed (same package).', components: [] });
+  }
+
+  await interaction.deferUpdate();
+
+  const message = await interaction.channel.messages.fetch({ message: entry.messageId, force: true });
+  const embed = EmbedBuilder.from(message.embeds[0]);
+  const fields = (embed.data.fields || []).map((f) => {
+    if (f.name === 'Package') return { ...f, value: newLabel };
+    if (f.name === 'Price') return { ...f, value: formatPeso(newPrice) };
+    return f;
+  });
+  embed.setFields(fields);
+  if (entry.amountPaid > 0) {
+    setPaymentProgressField(embed, entry.amountPaid, newPrice, (entry.payments && entry.payments.length) || 1);
+  }
+  embed.setDescription(orderHeadline(`${newLabel}  •  ${gameName}`, formatPeso(newPrice), icon));
+  await message.edit({ embeds: [embed] });
+
+  // Keep the first package so the ticket log can show "originally ..."
+  if (!entry.originalLabel) {
+    entry.originalLabel = entry.label;
+    entry.originalPrice = entry.price;
+  }
+  entry.label = newLabel;
+  entry.price = newPrice;
+  if (itemId) entry.itemId = itemId;
+  saveData();
+
+  // Update the ticket log (audit channel), not awaited, never blocks
+  updateTicketLogGameOrder(
+    entry,
+    `${newLabel}  •  ${gameName}`,
+    formatPeso(newPrice),
+    `${entry.originalLabel} (${formatPeso(entry.originalPrice)})`
+  );
+
+  await interaction.channel.send({
+    content: `<@${entry.userId}>`,
+    embeds: [
+      new EmbedBuilder()
+        .setColor(COLOR)
+        .setTitle(fill(M.orderUpdated.title))
+        .setDescription(
+          fill(M.orderUpdated.text, { staff: `${interaction.user}` }) +
+          '\n\n' +
+          orderHeadline(`${newLabel}  •  ${gameName}`, formatPeso(newPrice), icon)
+        )
+        .setTimestamp(),
+    ],
+  });
+
+  return interaction.editReply({ content: '✏️ Order updated.', components: [] });
+}
+
 // New package picked in the Edit dropdown -> update the order, the ticket log and tell the customer
 async function editGameSelect(interaction) {
   if (!isStaff(interaction.member)) {
@@ -246,59 +343,45 @@ async function editGameSelect(interaction) {
     });
   }
 
-  if (pkg.label === entry.label && pkg.price === entry.price) {
-    return interaction.update({ content: 'Nothing was changed (same package).', components: [] });
-  }
-
-  await interaction.deferUpdate();
-
-  const message = await interaction.channel.messages.fetch({ message: entry.messageId, force: true });
-  const embed = EmbedBuilder.from(message.embeds[0]);
-  const fields = (embed.data.fields || []).map((f) => {
-    if (f.name === 'Package') return { ...f, value: pkg.label };
-    if (f.name === 'Price') return { ...f, value: formatPeso(pkg.price) };
-    return f;
+  return applyPackageEdit(interaction, entry, {
+    gameName: game.name,
+    newLabel: pkg.label,
+    newPrice: pkg.price,
+    icon: '🎮',
   });
-  embed.setFields(fields);
-  if (entry.amountPaid > 0) {
-    setPaymentProgressField(embed, entry.amountPaid, pkg.price, (entry.payments && entry.payments.length) || 1);
+}
+
+async function editGiftCardSelect(interaction) {
+  if (!isStaff(interaction.member)) {
+    return interaction.reply({
+      content: 'Only staff can edit orders.',
+      flags: EPHEMERAL,
+    });
   }
-  embed.setDescription(orderHeadline(`${pkg.label}  •  ${game.name}`, formatPeso(pkg.price), '🎮'));
-  await message.edit({ embeds: [embed] });
 
-  // Keep the first package so the ticket log can show "originally ..."
-  if (!entry.originalLabel) {
-    entry.originalLabel = entry.label;
-    entry.originalPrice = entry.price;
+  const entry = data.queue.find((e) => e.channelId === interaction.channel.id);
+  if (!entry || entry.type !== 'giftcard') {
+    return interaction.update({
+      content: 'This order is no longer in the queue, so it can\'t be edited.',
+      components: [],
+    });
   }
-  entry.label = pkg.label;
-  entry.price = pkg.price;
-  saveData();
 
-  // Update the ticket log (audit channel), not awaited, never blocks
-  updateTicketLogGameOrder(
-    entry,
-    `${pkg.label}  •  ${game.name}`,
-    formatPeso(pkg.price),
-    `${entry.originalLabel} (${formatPeso(entry.originalPrice)})`
-  );
+  const item = findGiftCard(interaction.values[0]);
+  if (!item) {
+    return interaction.update({
+      content: 'That gift card item is not available anymore. Press Edit Order again.',
+      components: [],
+    });
+  }
 
-  await interaction.channel.send({
-    content: `<@${entry.userId}>`,
-    embeds: [
-      new EmbedBuilder()
-        .setColor(COLOR)
-        .setTitle(fill(M.orderUpdated.title))
-        .setDescription(
-          fill(M.orderUpdated.text, { staff: `${interaction.user}` }) +
-          '\n\n' +
-          orderHeadline(`${pkg.label}  •  ${game.name}`, formatPeso(pkg.price), '🎮')
-        )
-        .setTimestamp(),
-    ],
+  return applyPackageEdit(interaction, entry, {
+    gameName: 'Roblox Gift Card',
+    newLabel: item.name,
+    newPrice: item.price,
+    itemId: item.id,
+    icon: '🎁',
   });
-
-  return interaction.editReply({ content: '✏️ Order updated.', components: [] });
 }
 
 // Edit form submitted -> update the order amount and price
@@ -318,9 +401,9 @@ async function editOrderForm(interaction) {
     });
   }
 
-  if (entry.type === 'game') {
+  if (entry.type === 'game' || entry.type === 'giftcard') {
     return interaction.reply({
-      content: 'Use the Edit Order button for game orders.',
+      content: 'Use the Edit Order button for game or gift card orders.',
       flags: EPHEMERAL,
     });
   }
@@ -453,6 +536,8 @@ async function completeOrder(interaction) {
         });
       }
       data.stock -= amount;
+    } else if (entry && entry.type === 'giftcard') {
+      deductGiftCardStock(entry);
     }
     removeFromQueue(interaction.channel.id);
 
@@ -462,7 +547,7 @@ async function completeOrder(interaction) {
       orderId: (entry && entry.orderId),
       channelId: interaction.channel.id,
       userId: custId,
-      type: isRobuxOrder(embed) ? 'robux' : 'game',
+      type: isRobuxOrder(embed) ? 'robux' : (entry && entry.type) || 'game',
       amount: amount || 0,
       price: (entry && entry.price) || 0,
       gameName: (entry && entry.gameName) || 'Roblox',
@@ -511,7 +596,7 @@ async function completeOrder(interaction) {
     const getField = (name) => (fields.find((f) => f.name === name) || {}).value || '';
     const clean = (val) => val.replace(/```\n?/g, '').trim();
     const orderIdVal = getField('Order ID').replace(/[`#]/g, '').trim();
-    const accountVal = clean(getField('Account Username') || getField('Account Name') || getField('Player ID') || getField('User ID') || getField('UID') || '-');
+    const accountVal = clean(getField('Account Username') || getField('Recipient') || getField('Account Name') || getField('Player ID') || getField('User ID') || getField('UID') || '-');
     const priceVal = (getField('Price') || getField('Flash Price') || '').split('\n')[0].trim();
     const customer = customerId ? await interaction.guild.members.fetch(customerId).catch(() => null) : null;
 
@@ -666,6 +751,11 @@ async function handle(interaction) {
 
   if (interaction.isStringSelectMenu() && interaction.customId === 'edit_game_pkg') {
     await editGameSelect(interaction);
+    return true;
+  }
+
+  if (interaction.isStringSelectMenu() && interaction.customId === 'edit_giftcard_pkg') {
+    await editGiftCardSelect(interaction);
     return true;
   }
 
