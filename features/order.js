@@ -538,6 +538,9 @@ async function completeOrder(interaction) {
       data.stock -= amount;
     } else if (entry && entry.type === 'giftcard') {
       deductGiftCardStock(entry);
+      try {
+        require('./giftcard').refreshGiftCardPanel().catch(() => {});
+      } catch {}
     }
     removeFromQueue(interaction.channel.id);
 

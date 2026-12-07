@@ -168,7 +168,12 @@ async function markSentUnlocked(message, channel, guild, user, proof) {
 
   if (robux) data.stock -= amount;
   if (entry) {
-    if (entry.type === 'giftcard') deductGiftCardStock(entry);
+    if (entry.type === 'giftcard') {
+      deductGiftCardStock(entry);
+      try {
+        require('../features/giftcard').refreshGiftCardPanel().catch(() => {});
+      } catch {}
+    }
     entry.sentAt = Date.now();
     if (entry.paidAt) {
       const durationMins = (entry.sentAt - entry.paidAt) / (1000 * 60);

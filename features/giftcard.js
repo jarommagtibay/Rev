@@ -5,6 +5,8 @@ const {
   AttachmentBuilder,
   ButtonBuilder,
   ButtonStyle,
+  ChannelSelectMenuBuilder,
+  ChannelType,
   EmbedBuilder,
   FileUploadBuilder,
   LabelBuilder,
@@ -14,7 +16,8 @@ const {
   TextInputBuilder,
   TextInputStyle,
 } = require('discord.js');
-const { COLOR, CURRENCY, STAFF_ROLE_ID, SHOP_CLOSED_TEXT } = require('../config');
+const { COLOR, CURRENCY, STAFF_ROLE_ID, SHOP_CLOSED_TEXT, BUY_CHANNEL_ID, SHOP_PING_ROLE_ID } = require('../config');
+const client = require('../core/client');
 const {
   data,
   saveData,
@@ -120,6 +123,24 @@ const commands = [
     )
     .addSubcommand((sub) =>
       sub.setName('list').setDescription('View and manage all configured Roblox Gift Card items')
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('post')
+        .setDescription('Post or update the public Roblox Gift Card shop panel in a channel')
+        .addChannelOption((o) =>
+          o
+            .setName('channel')
+            .setDescription('Target channel where the Gift Card panel will be posted')
+            .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+            .setRequired(false)
+        )
+        .addBooleanOption((o) =>
+          o
+            .setName('ping')
+            .setDescription('Ping the shop ping role when posting (default: false)')
+            .setRequired(false)
+        )
     ),
 ];
 
@@ -312,6 +333,12 @@ async function handleGiftCardSetupModal(interaction) {
   }
 
   const { item, created } = res;
+  await refreshGiftCardPanel().catch(() => {});
+
+  const channelLine = data.giftCardChannelId
+    ? `• **Shop Panel Channel:** <#${data.giftCardChannelId}> *(updated automatically)*\n`
+    : `• **Shop Panel Channel:** *Not posted yet — click **Post to Channel** below or run \`/giftcard post\`*\n`;
+
   const embed = new EmbedBuilder()
     .setColor(0x00c853)
     .setTitle(created ? '🎁  Gift Card Item Added' : '✏️  Gift Card Item Updated')
@@ -320,11 +347,25 @@ async function handleGiftCardSetupModal(interaction) {
       `• **Price:** **${formatPeso(item.price)}**\n` +
       `• **Stock:** ${formatStockTag(item)}\n` +
       (item.description ? `• **Note:** ${item.description}\n` : '') +
-      `\n*Customers can now buy this via the **Roblox Gift Card** button on the Buy panel and see it in \`/prices\`!*`
+      channelLine +
+      `\n*Customers can also order via the **Roblox Gift Card** button on \`/panel\` and view prices in \`/prices\`!*`
     )
     .setTimestamp();
 
-  const payload = { embeds: [embed] };
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('gc_btn_post_pick')
+      .setLabel(data.giftCardChannelId ? 'Post / Change Channel' : 'Post to Channel')
+      .setEmoji('📢')
+      .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId('gc_btn_add')
+      .setLabel('Add Another')
+      .setEmoji('➕')
+      .setStyle(ButtonStyle.Success)
+  );
+
+  const payload = { embeds: [embed], components: [row] };
   const imgPath = getGiftCardImagePath(item.imageFile);
   if (imgPath) {
     const attName = path.basename(imgPath);
@@ -333,6 +374,120 @@ async function handleGiftCardSetupModal(interaction) {
   }
 
   return interaction.editReply(payload);
+}
+
+// Builds the public Gift Card panel payload (embeds + item pictures + Buy button)
+function buildPublicGiftCardPayload() {
+  const items = getGiftCards(true);
+  const allItems = getGiftCards(false);
+
+  let desc;
+  if (items.length > 0) {
+    const lines = items.slice(0, 25).map((item) => {
+      const stockNote = item.stock != null ? ` *(${item.stock} left)*` : '';
+      const descNote = item.description ? ` — *${item.description}*` : '';
+      return `• **${item.name}** — **${formatPeso(item.price)}**${stockNote}${descNote}`;
+    });
+    desc =
+      `Available **Roblox Gift Card** items:\n\n${lines.join('\n')}\n\n` +
+      `Click **🎁 Buy Roblox Gift Card** below to open a private order ticket!`;
+  } else if (allItems.length > 0) {
+    desc = 'All Roblox Gift Card items are currently **out of stock**. Please check back soon!';
+  } else {
+    desc = 'No Roblox Gift Card items are listed right now. Staff can add items using `/giftcard add`!';
+  }
+
+  const mainEmbed = new EmbedBuilder()
+    .setColor(COLOR)
+    .setAuthor({ name: 'REVÉUX  •  ROBLOX GIFT CARDS' })
+    .setTitle('🎁  Roblox Gift Card Shop')
+    .setDescription(desc)
+    .setFooter({ text: 'Reveux Shop • Instant ticket ordering' })
+    .setTimestamp();
+
+  const embeds = [mainEmbed];
+  const files = [];
+
+  for (const item of items.slice(0, 25)) {
+    if (files.length >= 9) break;
+    const imgPath = getGiftCardImagePath(item.imageFile);
+    if (!imgPath) continue;
+    const attName = path.basename(imgPath);
+    files.push(new AttachmentBuilder(imgPath, { name: attName }));
+
+    if (items.length === 1) {
+      mainEmbed.setImage(`attachment://${attName}`);
+    } else {
+      embeds.push(
+        new EmbedBuilder()
+          .setColor(COLOR)
+          .setTitle(item.name)
+          .setDescription(
+            `Price: **${formatPeso(item.price)}**` +
+            (item.stock != null ? ` • ${item.stock} left` : '') +
+            (item.description ? `\n*${item.description}*` : '')
+          )
+          .setThumbnail(`attachment://${attName}`)
+      );
+    }
+  }
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('buy_giftcard')
+      .setLabel('Buy Roblox Gift Card')
+      .setEmoji('🎁')
+      .setStyle(ButtonStyle.Danger),
+    new ButtonBuilder()
+      .setCustomId('check_my_order')
+      .setLabel('📋 Check My Order')
+      .setStyle(ButtonStyle.Secondary)
+  );
+
+  return { embeds, files, components: [row] };
+}
+
+// Posts the public Gift Card panel to a channel and saves it for automatic updates
+async function postGiftCardPanel(targetChannel, pingRole = false) {
+  if (!targetChannel) return null;
+
+  // Delete previous posted panel in that channel so it stays clean
+  if (data.giftCardChannelId === targetChannel.id && data.giftCardMessageId) {
+    try {
+      const old = await targetChannel.messages.fetch(data.giftCardMessageId);
+      await old.delete();
+    } catch {
+      // already deleted, ignore
+    }
+  }
+
+  const payload = buildPublicGiftCardPayload();
+  if (pingRole && SHOP_PING_ROLE_ID) {
+    payload.content = `<@&${SHOP_PING_ROLE_ID}>`;
+    payload.allowedMentions = { roles: [SHOP_PING_ROLE_ID] };
+  }
+
+  const sent = await targetChannel.send(payload);
+  data.giftCardChannelId = targetChannel.id;
+  data.giftCardMessageId = sent.id;
+  saveData();
+  return sent;
+}
+
+// Automatically refreshes the saved Gift Card panel in-place when items/prices/stock change
+async function refreshGiftCardPanel() {
+  if (!data.giftCardChannelId || !data.giftCardMessageId) return false;
+  try {
+    const channel = await client.channels.fetch(data.giftCardChannelId).catch(() => null);
+    if (!channel) return false;
+    const msg = await channel.messages.fetch(data.giftCardMessageId).catch(() => null);
+    if (!msg) return false;
+    await msg.edit(buildPublicGiftCardPayload());
+    return true;
+  } catch (err) {
+    console.warn('[giftcard] Could not refresh posted gift card panel:', err.message || err);
+    return false;
+  }
 }
 
 // Customer clicked "Roblox Gift Card" button on Buy panel -> show item cards (with pictures) + dropdown
@@ -709,7 +864,12 @@ function buildListPayload() {
       .setCustomId('gc_btn_remove')
       .setLabel('Remove Item')
       .setEmoji('🗑️')
-      .setStyle(ButtonStyle.Danger)
+      .setStyle(ButtonStyle.Danger),
+    new ButtonBuilder()
+      .setCustomId('gc_btn_post_pick')
+      .setLabel(data.giftCardChannelId ? 'Post / Change Channel' : 'Post to Channel')
+      .setEmoji('📢')
+      .setStyle(ButtonStyle.Secondary)
   );
 
   const lines = items.map((item, idx) => {
@@ -720,11 +880,15 @@ function buildListPayload() {
     );
   });
 
+  const channelStatus = data.giftCardChannelId
+    ? `\n\n📢 **Posted Channel:** <#${data.giftCardChannelId}>`
+    : `\n\n📢 **Posted Channel:** *Not posted yet — click **Post to Channel** or run \`/giftcard post\`*`;
+
   const mainEmbed = new EmbedBuilder()
     .setColor(COLOR)
     .setTitle('🎁  Configured Roblox Gift Card Items')
-    .setDescription(lines.join('\n'))
-    .setFooter({ text: `${items.length} item(s) • Click a button below to add, edit, or remove` })
+    .setDescription(lines.join('\n') + channelStatus)
+    .setFooter({ text: `${items.length} item(s) • Click a button below to add, edit, remove, or post` })
     .setTimestamp();
 
   const embeds = [mainEmbed];
@@ -813,6 +977,7 @@ async function runGiftCardCommand(interaction) {
     existing.price = Math.round(newPrice * 100) / 100;
     existing.updatedAt = Date.now();
     saveData();
+    await refreshGiftCardPanel().catch(() => {});
 
     return interaction.reply({
       content: `✅ Updated **${existing.name}** price: \`${formatPeso(oldPrice)}\` ➔ **${formatPeso(existing.price)}**.`,
@@ -833,6 +998,7 @@ async function runGiftCardCommand(interaction) {
     existing.stock = stockVal < 0 ? null : stockVal;
     existing.updatedAt = Date.now();
     saveData();
+    await refreshGiftCardPanel().catch(() => {});
 
     return interaction.reply({
       content: `✅ Updated **${existing.name}** stock to **${formatStockTag(existing)}**.`,
@@ -849,6 +1015,7 @@ async function runGiftCardCommand(interaction) {
         flags: EPHEMERAL,
       });
     }
+    await refreshGiftCardPanel().catch(() => {});
     return interaction.reply({
       content: `🗑️ Removed **${removed.name}** (${formatPeso(removed.price)}) from Roblox Gift Cards.`,
       flags: EPHEMERAL,
@@ -857,6 +1024,34 @@ async function runGiftCardCommand(interaction) {
 
   if (sub === 'list') {
     return interaction.reply(buildListPayload());
+  }
+
+  if (sub === 'post') {
+    const picked = interaction.options.getChannel('channel');
+    const wantPing = interaction.options.getBoolean('ping') || false;
+
+    await interaction.deferReply({ flags: EPHEMERAL });
+
+    let targetChannel = picked;
+    if (!targetChannel && data.giftCardChannelId) {
+      targetChannel = await client.channels.fetch(data.giftCardChannelId).catch(() => null);
+    }
+    if (!targetChannel && BUY_CHANNEL_ID) {
+      targetChannel = await client.channels.fetch(BUY_CHANNEL_ID).catch(() => null);
+    }
+    if (!targetChannel) targetChannel = interaction.channel;
+
+    try {
+      await postGiftCardPanel(targetChannel, wantPing);
+      return interaction.editReply({
+        content: `✅ Posted the **Roblox Gift Card Shop** panel in ${targetChannel}!\n*Future edits via \`/giftcard\` will update this message automatically.*`,
+      });
+    } catch (err) {
+      console.error('Could not post gift card panel:', err);
+      return interaction.editReply({
+        content: `⚠️ Could not post in ${targetChannel}. Check that I have permission to **Send Messages**, **Embed Links**, and **Attach Files** there.`,
+      });
+    }
   }
 }
 
@@ -886,6 +1081,22 @@ async function handle(interaction) {
   if (interaction.isButton()) {
     if (interaction.customId === 'buy_giftcard') {
       await showGiftCardMenu(interaction);
+      return true;
+    }
+    if (interaction.customId === 'gc_btn_post_pick') {
+      if (!isStaff(interaction.member)) {
+        await interaction.reply({ content: 'Only staff can post the Roblox Gift Card panel.', flags: EPHEMERAL });
+        return true;
+      }
+      const channelMenu = new ChannelSelectMenuBuilder()
+        .setCustomId('gc_select_channel')
+        .setPlaceholder('Select the channel where Gift Cards should be posted')
+        .setChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement);
+      await interaction.reply({
+        content: '📢 Choose the channel where you want to post the **Roblox Gift Card Shop** panel:',
+        components: [new ActionRowBuilder().addComponents(channelMenu)],
+        flags: EPHEMERAL,
+      });
       return true;
     }
     if (interaction.customId === 'gc_btn_add') {
@@ -950,6 +1161,7 @@ async function handle(interaction) {
         return true;
       }
       const removed = removeGiftCard(interaction.values[0]);
+      if (removed) await refreshGiftCardPanel().catch(() => {});
       await interaction.update({
         content: removed
           ? `🗑️ Removed **${removed.name}** (${formatPeso(removed.price)}).`
@@ -958,6 +1170,33 @@ async function handle(interaction) {
       });
       return true;
     }
+  }
+
+  if (interaction.isChannelSelectMenu() && interaction.customId === 'gc_select_channel') {
+    if (!isStaff(interaction.member)) {
+      await interaction.reply({ content: 'Only staff can post the Roblox Gift Card panel.', flags: EPHEMERAL });
+      return true;
+    }
+    const targetChannel = interaction.channels.first();
+    if (!targetChannel) {
+      await interaction.reply({ content: 'Please select a valid text channel.', flags: EPHEMERAL });
+      return true;
+    }
+    await interaction.deferUpdate();
+    try {
+      await postGiftCardPanel(targetChannel, false);
+      await interaction.editReply({
+        content: `✅ Posted the **Roblox Gift Card Shop** panel in ${targetChannel}!\n*Any future edits via \`/giftcard\` will update it automatically.*`,
+        components: [],
+      });
+    } catch (err) {
+      console.error('Could not post gift card panel:', err);
+      await interaction.editReply({
+        content: `⚠️ Could not post in ${targetChannel}. Check my permissions there (**Send Messages**, **Embed Links**, **Attach Files**).`,
+        components: [],
+      });
+    }
+    return true;
   }
 
   if (interaction.isModalSubmit()) {
@@ -974,4 +1213,4 @@ async function handle(interaction) {
   return false;
 }
 
-module.exports = { commands, handle, buildGiftCardSetupModal };
+module.exports = { commands, handle, buildGiftCardSetupModal, refreshGiftCardPanel };

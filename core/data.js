@@ -38,6 +38,8 @@ function loadData() {
       transcriptIndex: Array.isArray(d.transcriptIndex) ? d.transcriptIndex : [],
       aiLearning: d.aiLearning && typeof d.aiLearning === 'object' ? d.aiLearning : { providers: {} },
       giftCards: Array.isArray(d.giftCards) ? d.giftCards : [],
+      giftCardChannelId: d.giftCardChannelId || null,
+      giftCardMessageId: d.giftCardMessageId || null,
     };
   } catch (err) {
     // If data.json exists but is broken, keep a copy so it is not overwritten and lost
@@ -77,6 +79,8 @@ function loadData() {
       transcriptIndex: [],
       aiLearning: { providers: {} },
       giftCards: [],
+      giftCardChannelId: null,
+      giftCardMessageId: null,
     };
   }
 }

@@ -121,6 +121,9 @@ async function runSetup(interaction) {
       description: itemNote !== null ? itemNote : undefined,
     });
     if (res) {
+      try {
+        require('./giftcard').refreshGiftCardPanel().catch(() => {});
+      } catch {}
       giftCardNote = `\n🎁 ${res.created ? 'Added' : 'Updated'} Gift Card: **${res.item.name}** — **${formatPeso(res.item.price)}**`;
     }
   } else {

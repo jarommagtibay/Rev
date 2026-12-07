@@ -327,7 +327,7 @@ function buildStaffHelpEmbed() {
         name: '🛒  Shop & Stock Management',
         value:
           `• \`/${c.setup} [stock] [rate] [item] [item_price]\` — Set Robux stock/rate or open Gift Card setup window\n` +
-          '• `/giftcard <add|edit|price|stock|remove|list>` — Open a popup window to add/edit Roblox Gift Card items, prices & pictures\n' +
+          '• `/giftcard <add|edit|price|stock|remove|list|post>` — Manage Roblox Gift Card items (with picture window) & post to any channel\n' +
           `• \`/${c.shop} <open|close> [reason]\` — Open or close the shop (posts banner & pings ping role)\n` +
           `• \`/${c.publicstock}\` — Post or refresh the live public Robux stock board in \`#stock\`\n` +
           `• \`/${c.buy}\` — Post the main Buy panel with game buttons and Roblox in \`#buy\`\n` +
