@@ -45,6 +45,7 @@ const {
   getAmount,
   isPaid,
   isRobuxOrder,
+  isGiftCardOrder,
   ticketRows,
   vouchRow,
   postReceipt,
@@ -578,7 +579,7 @@ async function completeOrder(interaction) {
 
   await interaction.update({
     embeds: [embed],
-    components: ticketRows('completed'),
+    components: ticketRows('completed', true, true, false, Boolean(entry && entry.isExpress), isGiftCardOrder(embed)),
   });
   await interaction.followUp({
     content: '✅ Order completed.',

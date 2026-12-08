@@ -32,7 +32,7 @@ const {
   getGiftCardImagePath,
   saveGiftCardImageFile,
 } = require('../core/data');
-const { EPHEMERAL, isStaff, ticketLimitMessage } = require('../core/helpers');
+const { EPHEMERAL, isStaff, ticketLimitMessage, getCustomerId } = require('../core/helpers');
 const {
   orderHeadline,
   ticketRows,
@@ -706,7 +706,7 @@ async function createGiftCardTicket(interaction) {
   const channel = await createTicketChannel(interaction, position, safeName, 'giftcard');
 
   const embed = new EmbedBuilder()
-    .setAuthor({ name: 'REVÉUX  •  ORDER TICKET' })
+    .setAuthor({ name: 'REVÉUX  •  GIFT CARD TICKET' })
     .setTitle('🎁  New Roblox Gift Card Order')
     .setColor(COLOR)
     .setDescription(orderHeadline(`${item.name}  •  Roblox Gift Card`, formatPeso(price) + promoNote + expressNote, '🎁'))
@@ -741,7 +741,7 @@ async function createGiftCardTicket(interaction) {
   const ticketMsgOpts = {
     content: `${interaction.user} ${staffAlert}`,
     embeds: [embed],
-    components: ticketRows('open', false, true, false, Boolean(isExpress)),
+    components: ticketRows('open', false, true, false, Boolean(isExpress), true),
     allowedMentions: { parse: ['users', 'roles'] },
   };
 
@@ -1067,6 +1067,143 @@ async function handleAutocomplete(interaction) {
   await interaction.respond(items);
 }
 
+// Staff clicks "Put Gift Code" inside a gift card ticket -> opens modal to paste code
+async function handlePutGiftCodeButton(interaction) {
+  if (!isStaff(interaction.member)) {
+    return interaction.reply({
+      content: 'Only staff can add the gift card code.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  const saved = (data.giftCardCodes && data.giftCardCodes[interaction.channel.id]) || null;
+  const modal = new ModalBuilder()
+    .setCustomId('gc_put_code_modal')
+    .setTitle('Enter Gift Card Code');
+
+  const codeInput = new TextInputBuilder()
+    .setCustomId('gc_code_input')
+    .setLabel('Gift Card Code / PIN')
+    .setPlaceholder('Paste the Roblox Gift Card code here')
+    .setStyle(TextInputStyle.Paragraph)
+    .setRequired(true)
+    .setMaxLength(500);
+  if (saved && saved.code) codeInput.setValue(saved.code.slice(0, 500));
+
+  const noteInput = new TextInputBuilder()
+    .setCustomId('gc_code_note')
+    .setLabel('Instructions / Note (optional)')
+    .setPlaceholder('e.g. Redeem at roblox.com/redeem')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(false)
+    .setMaxLength(200);
+  if (saved && saved.note) noteInput.setValue(saved.note.slice(0, 200));
+
+  modal.addComponents(
+    new ActionRowBuilder().addComponents(codeInput),
+    new ActionRowBuilder().addComponents(noteInput)
+  );
+
+  return interaction.showModal(modal);
+}
+
+// Staff submits gift card code modal -> stores code and notifies customer with Copy button
+async function handlePutGiftCodeModal(interaction) {
+  if (!isStaff(interaction.member)) {
+    return interaction.reply({
+      content: 'Only staff can add the gift card code.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  const code = (interaction.fields.getTextInputValue('gc_code_input') || '').trim();
+  const note = (interaction.fields.getTextInputValue('gc_code_note') || '').trim();
+  if (!code) {
+    return interaction.reply({
+      content: '⚠️ Please enter a gift card code.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  await interaction.deferReply({ flags: EPHEMERAL });
+
+  if (!data.giftCardCodes || typeof data.giftCardCodes !== 'object') data.giftCardCodes = {};
+  data.giftCardCodes[interaction.channel.id] = {
+    code,
+    note,
+    setBy: interaction.user.id,
+    setByName: interaction.user.username,
+    updatedAt: Date.now(),
+  };
+
+  const entry = data.queue.find((e) => e.channelId === interaction.channel.id);
+  if (entry) entry.giftCardCode = code;
+  saveData();
+
+  const customerId = (entry && entry.userId) || getCustomerId(interaction.channel);
+  const copyRow = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('gc_copy_code')
+      .setLabel('Copy Gift Code')
+      .setEmoji('📋')
+      .setStyle(ButtonStyle.Success)
+  );
+
+  await interaction.channel.send({
+    content: customerId ? `<@${customerId}>` : undefined,
+    embeds: [
+      new EmbedBuilder()
+        .setColor(0x00c853)
+        .setTitle('🎁  Gift Card Code Ready!')
+        .setDescription(
+          `${customerId ? `<@${customerId}>, y` : 'Y'}our **Roblox Gift Card code** has been added by ${interaction.user}!\n\n` +
+          `Tap **📋 Copy Gift Code** below (or on your order card above) to copy your code cleanly.` +
+          (note ? `\n\n📝 **Note:** ${note}` : '')
+        )
+        .setFooter({ text: 'Redeem at roblox.com/redeem • Keep your code private' })
+        .setTimestamp(),
+    ],
+    components: [copyRow],
+    allowedMentions: customerId ? { users: [customerId] } : { parse: [] },
+  });
+
+  return interaction.editReply({
+    content: '✅ Gift card code saved and customer notified with the **Copy Gift Code** button!',
+  });
+}
+
+// Customer (or staff) clicks "Copy Gift Code" -> private ephemeral reply with 1-tap copyable code block
+async function handleCopyGiftCodeButton(interaction) {
+  const customerId = getCustomerId(interaction.channel);
+  if (customerId && interaction.user.id !== customerId && !isStaff(interaction.member)) {
+    return interaction.reply({
+      content: 'Only the customer of this ticket or staff can view this gift card code.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  const saved = data.giftCardCodes && data.giftCardCodes[interaction.channel.id];
+  const entry = data.queue.find((e) => e.channelId === interaction.channel.id);
+  const code = (saved && saved.code) || (entry && entry.giftCardCode) || '';
+  const note = (saved && saved.note) || '';
+
+  if (!code) {
+    return interaction.reply({
+      content: '⏳ Staff has not pasted your gift card code yet. Please wait a moment!',
+      flags: EPHEMERAL,
+    });
+  }
+
+  return interaction.reply({
+    content:
+      `🎁 **Your Roblox Gift Card Code** *(tap the copy icon on the box below)*:\n` +
+      `\`\`\`\n${code}\n\`\`\`` +
+      (note ? `📝 **Note:** ${note}\n` : '') +
+      `🔗 Redeem at: https://www.roblox.com/redeem`,
+    flags: EPHEMERAL,
+  });
+}
+
 async function handle(interaction) {
   if (interaction.isAutocomplete() && interaction.commandName === 'giftcard') {
     await handleAutocomplete(interaction);
@@ -1081,6 +1218,14 @@ async function handle(interaction) {
   if (interaction.isButton()) {
     if (interaction.customId === 'buy_giftcard') {
       await showGiftCardMenu(interaction);
+      return true;
+    }
+    if (interaction.customId === 'gc_put_code') {
+      await handlePutGiftCodeButton(interaction);
+      return true;
+    }
+    if (interaction.customId === 'gc_copy_code') {
+      await handleCopyGiftCodeButton(interaction);
       return true;
     }
     if (interaction.customId === 'gc_btn_post_pick') {
@@ -1200,6 +1345,10 @@ async function handle(interaction) {
   }
 
   if (interaction.isModalSubmit()) {
+    if (interaction.customId === 'gc_put_code_modal') {
+      await handlePutGiftCodeModal(interaction);
+      return true;
+    }
     if (interaction.customId === 'giftcard_item_modal' || interaction.customId.startsWith('giftcard_item_modal:')) {
       await handleGiftCardSetupModal(interaction);
       return true;

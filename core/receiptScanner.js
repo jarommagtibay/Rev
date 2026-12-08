@@ -322,8 +322,8 @@ function comparePaymentPrice(scannedAmount, expectedPrice) {
     diff,
     shortage: 0,
     excess,
-    badge: `ℹ️ Overpayment (+₱${excess.toFixed(2)})`,
-    message: `Receipt shows ₱${sVal.toFixed(2)}, which is ₱${excess.toFixed(2)} more than order total (₱${eVal.toFixed(2)})`,
+    badge: `💝 Overpayment (+₱${excess.toFixed(2)} Tip!)`,
+    message: `Receipt shows ₱${sVal.toFixed(2)}, which includes a ₱${excess.toFixed(2)} tip above order total (₱${eVal.toFixed(2)})`,
   };
 }
 

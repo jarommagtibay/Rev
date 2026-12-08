@@ -38,6 +38,7 @@ function loadData() {
       transcriptIndex: Array.isArray(d.transcriptIndex) ? d.transcriptIndex : [],
       aiLearning: d.aiLearning && typeof d.aiLearning === 'object' ? d.aiLearning : { providers: {} },
       giftCards: Array.isArray(d.giftCards) ? d.giftCards : [],
+      giftCardCodes: d.giftCardCodes && typeof d.giftCardCodes === 'object' ? d.giftCardCodes : {},
       giftCardChannelId: d.giftCardChannelId || null,
       giftCardMessageId: d.giftCardMessageId || null,
     };
@@ -79,6 +80,7 @@ function loadData() {
       transcriptIndex: [],
       aiLearning: { providers: {} },
       giftCards: [],
+      giftCardCodes: {},
       giftCardChannelId: null,
       giftCardMessageId: null,
     };

@@ -47,6 +47,13 @@ async function sendCustomerDmReceipt(channel, closedByUser) {
       promoLine = `\n\n🎁 **Your Promo Code for Next Order:**\n\`\`\`${entry.givenPromo.code}\`\`\`**Discount:** ${entry.givenPromo.desc}\nEnter this code in the **Promo Code** field when you place your next order!`;
     }
 
+    // If a gift card code was pasted in this ticket, include a backup copy in DM
+    const savedGiftCode = data.giftCardCodes && data.giftCardCodes[channel.id];
+    const gcCodeStr = (savedGiftCode && savedGiftCode.code) || (entry && entry.giftCardCode) || '';
+    const giftCodeLine = gcCodeStr
+      ? `\n\n🔑 **Your Roblox Gift Card Code:**\n\`\`\`\n${gcCodeStr}\n\`\`\``
+      : '';
+
     const orderId = (entry && entry.orderId) || 'REV-XXXX';
 
     const dmEmbed = new EmbedBuilder()
@@ -57,6 +64,7 @@ async function sendCustomerDmReceipt(channel, closedByUser) {
         `**Order ID:** \`#${orderId}\`\n` +
         `${orderLine}\n\n` +
         '⭐ If you enjoyed our service, don\'t forget to leave a vouch in the server. Thank you for your support!' +
+        giftCodeLine +
         promoLine
       )
       .setFooter({ text: `Order #${orderId} • Handled by @${closedByUser.username} • Reveux Shop` })

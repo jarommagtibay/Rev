@@ -7,7 +7,7 @@ const {
   EmbedBuilder,
   PermissionFlagsBits,
 } = require('discord.js');
-const { COLOR, CURRENCY, RECEIPT_CHANNEL_ID, STAFF_ROLE_ID, CATEGORY_ID, PAYEES } = require('../config');
+const { COLOR, CURRENCY, RECEIPT_CHANNEL_ID, STAFF_ROLE_ID, CATEGORY_ID, PAYEES, TIP_CHANNEL_ID } = require('../config');
 const client = require('./client');
 const M = require('../messages');
 const { baseName, fill } = require('./helpers');
@@ -56,9 +56,15 @@ function isPaid(embed) {
   return (embed.data.fields || []).some((f) => f.name === 'Payment');
 }
 
-// true for Robux orders, false for game credit orders (ML / HOK / CODM)
+// true for Robux orders, false for game credit orders (ML / HOK / CODM) or gift cards
 function isRobuxOrder(embed) {
   return (embed.data.fields || []).some((f) => f.name === 'Robux Amount');
+}
+
+// true for Roblox Gift Card orders
+function isGiftCardOrder(embed) {
+  const fields = (embed && (embed.data ? embed.data.fields : embed.fields)) || [];
+  return fields.some((f) => f.name === 'Game' && String(f.value).trim() === 'Roblox Gift Card');
 }
 
 // Adds the Payment field (kept before Status and Vouch)
@@ -109,29 +115,52 @@ function getAmount(embed) {
 // Buttons shown in the ticket depending on the order stage
 // paid = true once staff marked the payment as received (hides that button)
 // canEdit is not used anymore: Edit Order now shows for Robux AND game orders
-function ticketRows(stage, paid, canEdit = true, onHold = false, isExpress = false) {
+function ticketRows(stage, paid, canEdit = true, onHold = false, isExpress = false, isGiftCard = false) {
   const btn = (id, label, style) =>
     new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style);
 
-  // After the order is completed only Close remains
+  const giftCardRow = isGiftCard
+    ? new ActionRowBuilder().addComponents(
+        ...(stage !== 'completed'
+          ? [
+              new ButtonBuilder()
+                .setCustomId('gc_put_code')
+                .setLabel('Put Gift Code')
+                .setEmoji('🔑')
+                .setStyle(ButtonStyle.Primary),
+            ]
+          : []),
+        new ButtonBuilder()
+          .setCustomId('gc_copy_code')
+          .setLabel('Copy Gift Code')
+          .setEmoji('📋')
+          .setStyle(ButtonStyle.Success)
+      )
+    : null;
+
+  // After the order is completed only Close remains (plus Copy Gift Code for gift card orders)
   if (stage === 'completed') {
-    return [
+    const rows = [
       new ActionRowBuilder().addComponents(
         btn('copy_info', 'Copy Info', ButtonStyle.Danger),
         btn('close_ticket', 'Close Ticket', ButtonStyle.Danger)
       ),
     ];
+    if (giftCardRow) rows.push(giftCardRow);
+    return rows;
   }
 
-  // After the order is sent: Complete (staff) or Close
+  // After the order is sent: Complete (staff) or Close (plus Gift Code buttons if gift card)
   if (stage === 'sent') {
-    return [
+    const rows = [
       new ActionRowBuilder().addComponents(
         btn('complete_order', 'Complete Order (Staff)', ButtonStyle.Danger),
         btn('copy_info', 'Copy Info', ButtonStyle.Danger),
         btn('close_ticket', 'Close Ticket', ButtonStyle.Danger)
       ),
     ];
+    if (giftCardRow) rows.push(giftCardRow);
+    return rows;
   }
 
   const staffButtons = [];
@@ -154,10 +183,12 @@ function ticketRows(stage, paid, canEdit = true, onHold = false, isExpress = fal
     );
   }
 
-  return [
+  const rows = [
     new ActionRowBuilder().addComponents(staffButtons),
     row2,
   ];
+  if (giftCardRow) rows.push(giftCardRow);
+  return rows;
 }
 
 // The Rating / Vouch buttons sent as a NEW message at the bottom of the ticket.
@@ -349,8 +380,9 @@ function makeSafeName(user) {
 // Creates the private ticket channel (customer + staff + bot only)
 // product = 'robux' or the game key (e.g. 'ml'), saved in the topic so the bot can count tickets per product
 async function createTicketChannel(interaction, position, safeName, product) {
+  const prefix = product === 'giftcard' ? `giftcard-${position}` : `queue-${position}`;
   return interaction.guild.channels.create({
-    name: `queue-${position}-${safeName}`,
+    name: `${prefix}-${safeName}`,
     type: ChannelType.GuildText,
     parent: CATEGORY_ID || null,
     topic: `ticket:${interaction.user.id}:${product}`,
@@ -398,7 +430,7 @@ async function createTicketChannel(interaction, position, safeName, product) {
 const PAYMENT_TEXT_DEFAULTS = {
   qrIntro: 'Staff will send you the QR code here. Once you have paid, send your receipt in this ticket.',
   noReceipt: '🧾  **No receipt = no process!**',
-  refundNote: '⚠️  **For force refund, 30% of the total will be deducted.**',
+  refundNote: '⚠️  **For force refund, 20% of the total will be deducted.**',
   footer: 'Staff will send the payment QR in this ticket',
 };
 
@@ -464,6 +496,44 @@ function findStaffFromEmbed(embed, channelId) {
   return null;
 }
 
+// Posts an automatic thank-you message in TIP_CHANNEL_ID when an overpayment is treated as a tip
+async function postTipThankYou({ userId, orderId, itemText, orderTotal, paidTotal, tipAmount, ticketChannel }) {
+  if (!TIP_CHANNEL_ID || !(Number(tipAmount) >= 0.01)) return false;
+  try {
+    const tipChannel = await client.channels.fetch(TIP_CHANNEL_ID).catch(() => null);
+    if (!tipChannel) return false;
+
+    const tipNum = Number(tipAmount);
+    const totalNum = Number(orderTotal) || 0;
+    const paidNum = Number(paidTotal) || totalNum + tipNum;
+
+    const embed = new EmbedBuilder()
+      .setColor(0xff4d6d)
+      .setTitle('💝  Thank You for the Tip!')
+      .setDescription(
+        `Thank you so much ${userId ? `<@${userId}>` : 'customer'} for your generous tip! ♥\n\n` +
+        `• **Tip Amount:** **${CURRENCY}${tipNum.toFixed(2)}**\n` +
+        (itemText ? `• **Order:** ${orderId ? `\`#${orderId}\` — ` : ''}${itemText}\n` : '') +
+        (totalNum > 0
+          ? `• **Order Total:** **${CURRENCY}${totalNum.toFixed(2)}** • **Amount Paid:** **${CURRENCY}${paidNum.toFixed(2)}**\n`
+          : '') +
+        (ticketChannel ? `• **Ticket:** <#${ticketChannel.id}>` : '')
+      )
+      .setFooter({ text: 'Revéux Shop • Excess payment appreciated as a tip!' })
+      .setTimestamp();
+
+    await tipChannel.send({
+      content: userId ? `💝 Thank you for the tip, <@${userId}>!` : undefined,
+      embeds: [embed],
+      allowedMentions: userId ? { users: [userId] } : { parse: [] },
+    });
+    return true;
+  } catch (err) {
+    console.warn('[tip] Could not post thank-you message to TIP_CHANNEL_ID:', err.message || err);
+    return false;
+  }
+}
+
 module.exports = {
   orderHeadline,
   setPositionField,
@@ -472,6 +542,7 @@ module.exports = {
   isVouched,
   isPaid,
   isRobuxOrder,
+  isGiftCardOrder,
   setPaymentField,
   setPaymentProgressField,
   getAmount,
@@ -482,4 +553,5 @@ module.exports = {
   createTicketChannel,
   sendPaymentMessage,
   findStaffFromEmbed,
+  postTipThankYou,
 };

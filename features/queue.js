@@ -19,6 +19,7 @@ const {
   setPositionField,
   stageFromEmbed,
   isPaid,
+  isGiftCardOrder,
   ticketRows,
 } = require('../core/ticket');
 const { refreshQueue } = require('../core/queue');
@@ -85,7 +86,7 @@ async function holdTicket(channel, staffMember, reason = '') {
     const stage = stageFromEmbed(embed);
     await message.edit({
       embeds: [embed],
-      components: ticketRows(stage, isPaid(embed), true, true, Boolean(entry.isExpress)),
+      components: ticketRows(stage, isPaid(embed), true, true, Boolean(entry.isExpress), isGiftCardOrder(embed)),
     });
     entry.shownPosition = '⏸️ On Hold';
     saveData();
@@ -142,7 +143,7 @@ async function unholdTicket(channel, staffMember, positionOption = 'front') {
     const stage = stageFromEmbed(embed);
     await message.edit({
       embeds: [embed],
-      components: ticketRows(stage, isPaid(embed), true, false, Boolean(entry.isExpress)),
+      components: ticketRows(stage, isPaid(embed), true, false, Boolean(entry.isExpress), isGiftCardOrder(embed)),
     });
   } catch (err) {
     // message not found, ignore

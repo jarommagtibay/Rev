@@ -5,9 +5,9 @@ const { AttachmentBuilder, EmbedBuilder, SlashCommandBuilder } = require('discor
 const { COLOR, CURRENCY, QR_FILES, QR_NAMES, QR_LABELS, QR_DETAILS } = require('../config');
 const M = require('../messages');
 const { data, saveData, formatPeso, orderPriceText, recordOcrOutcome } = require('../core/data');
-const { EPHEMERAL, isStaff } = require('../core/helpers');
+const { EPHEMERAL, isStaff, orderLabel } = require('../core/helpers');
 const { markPaymentReceived, runOrderCommand } = require('../core/orderActions');
-const { setPaymentProgressField } = require('../core/ticket');
+const { setPaymentProgressField, postTipThankYou } = require('../core/ticket');
 
 const commands = [
   new SlashCommandBuilder()
@@ -246,6 +246,7 @@ async function runAddPayment(interaction) {
       recordOcrOutcome(entry.lastScannedReceipt.provider, false);
     }
     entry.payments = [];
+    if (reset) entry.tipLoggedAmount = 0;
   }
 
   entry.payments.push({
@@ -277,6 +278,25 @@ async function runAddPayment(interaction) {
   }
 
   const isComplete = orderTotal > 0 && remaining <= 0.01;
+  const excess = orderTotal > 0 ? Math.round((entry.amountPaid - orderTotal) * 100) / 100 : 0;
+  if (excess >= 0.01) {
+    const alreadyTipped = Number(entry.tipLoggedAmount) || 0;
+    const newTip = Math.round((excess - alreadyTipped) * 100) / 100;
+    if (newTip >= 0.01) {
+      entry.tipLoggedAmount = excess;
+      saveData();
+      postTipThankYou({
+        userId: entry.userId,
+        orderId: entry.orderId,
+        itemText: orderLabel(entry),
+        orderTotal,
+        paidTotal: entry.amountPaid,
+        tipAmount: newTip,
+        ticketChannel: interaction.channel,
+      }).catch(() => {});
+    }
+  }
+
   const breakdown = entry.payments
     .map(
       (p, idx) =>
@@ -296,7 +316,9 @@ async function runAddPayment(interaction) {
             `${breakdown}\n\n` +
             `• **Paid So Far:** **${CURRENCY}${entry.amountPaid.toFixed(2)}** / **${CURRENCY}${orderTotal.toFixed(2)}**\n` +
             (isComplete
-              ? `• **Status:** ✅ **Paid in Full**`
+              ? excess >= 0.01
+                ? `• **Status:** ✅ **Paid in Full** (+**${CURRENCY}${excess.toFixed(2)}** Tip 💝)`
+                : `• **Status:** ✅ **Paid in Full**`
               : `• **Remaining Balance:** **${CURRENCY}${remaining.toFixed(2)}** ⏳`)
         )
         .setFooter({ text: `Recorded by @${interaction.user.username}` })

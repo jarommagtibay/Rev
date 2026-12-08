@@ -31,6 +31,7 @@ const {
   setPaymentProgressField,
   getAmount,
   isRobuxOrder,
+  isGiftCardOrder,
   ticketRows,
   vouchRow,
 } = require('./ticket');
@@ -86,7 +87,7 @@ async function markPaymentReceivedUnlocked(message, channel, user) {
   }
   await message.edit({
     embeds: [embed],
-    components: ticketRows(stage, true, isRobuxOrder(embed), Boolean(entry && entry.onHold), Boolean(entry && entry.isExpress)),
+    components: ticketRows(stage, true, isRobuxOrder(embed), Boolean(entry && entry.onHold), Boolean(entry && entry.isExpress), isGiftCardOrder(embed)),
   });
 
   await channel.send(
@@ -114,7 +115,7 @@ async function markProcessingUnlocked(message, channel, user) {
   }
   await message.edit({
     embeds: [embed],
-    components: ticketRows('processing', isPaid(embed), isRobuxOrder(embed), Boolean(entry && entry.onHold), Boolean(entry && entry.isExpress)),
+    components: ticketRows('processing', isPaid(embed), isRobuxOrder(embed), Boolean(entry && entry.onHold), Boolean(entry && entry.isExpress), isGiftCardOrder(embed)),
   });
 
   await channel.send(
@@ -207,7 +208,7 @@ async function markSentUnlocked(message, channel, guild, user, proof) {
 
   setPositionField(embed, 'Sent');
   setStatusField(embed, `Sent by ${user}`);
-  await message.edit({ embeds: [embed], components: ticketRows('sent') });
+  await message.edit({ embeds: [embed], components: ticketRows('sent', true, true, false, Boolean(entry && entry.isExpress), isGiftCardOrder(embed)) });
 
   // Rename the ticket to sent-username
   safeRenameChannel(channel, `sent-${baseName(channel.name)}`);

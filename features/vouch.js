@@ -30,6 +30,7 @@ const {
   stageFromEmbed,
   isVouched,
   isRobuxOrder,
+  isGiftCardOrder,
   getAmount,
   ticketRows,
   postReceipt,
@@ -338,7 +339,7 @@ async function postVouch(interaction) {
 
   await mainMessage.edit({
     embeds: [ticketEmbed],
-    components: ticketRows('completed'),
+    components: ticketRows('completed', true, true, false, false, isGiftCardOrder(ticketEmbed)),
   });
 
   if (!wasCompleted) {

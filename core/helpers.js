@@ -82,9 +82,9 @@ function ticketMessage(
   return message;
 }
 
-// Strips "ticket-", "queue-3-", "sent-", "done-", "hold-" or "unvouched-" from a channel name
+// Strips "ticket-", "queue-3-", "giftcard-3-", "express-3-", "sent-", "done-", "hold-" or "unvouched-" from a channel name
 function baseName(channelName) {
-  return channelName.replace(/^(ticket|queue-\d+|sent|done|hold|unvouched)-/, '');
+  return channelName.replace(/^(ticket|queue-\d+|giftcard-(?:express-)?\d+|express-\d+|sent|done|hold|unvouched)-/, '');
 }
 
 // Safely renames a channel with automatic rate-limit backoff and retry

@@ -60,8 +60,15 @@ async function refreshQueueNow(guild) {
   for (let i = 0; i < activeQueue.length; i++) {
     const entry = activeQueue[i];
     const isExp = Boolean(entry.isExpress);
+    const isGiftCard = entry.type === 'giftcard';
     const posText = isExp ? `#${i + 1} ⚡ EXPRESS` : `#${i + 1}`;
-    const namePrefix = isExp ? `express-${i + 1}` : `queue-${i + 1}`;
+    const namePrefix = isGiftCard
+      ? isExp
+        ? `giftcard-express-${i + 1}`
+        : `giftcard-${i + 1}`
+      : isExp
+      ? `express-${i + 1}`
+      : `queue-${i + 1}`;
     try {
       const { channel, changed } = await syncTicket(
         guild,

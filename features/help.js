@@ -200,7 +200,7 @@ function buildCustomerHelpEmbed(category = 'overview') {
           {
             name: '⚠️  Force Refund Policy',
             value:
-              '**For force refund, 30% of the total will be deducted.** Please be sure of your purchase before paying.',
+              '**For force refund, 20% of the total will be deducted.** Please be sure of your purchase before paying.',
           }
         )
         .setFooter({ text: 'Part 4 of 7 • Use the dropdown below to explore other topics' });

@@ -8,6 +8,7 @@ const {
   stageFromEmbed,
   isPaid,
   isRobuxOrder,
+  isGiftCardOrder,
   ticketRows,
   setPaymentProgressField,
 } = require('../core/ticket');
@@ -115,7 +116,7 @@ async function handleUpgradeExpress(interaction) {
     const paid = isPaid(embed);
     await mainMsg.edit({
       embeds: [embed],
-      components: ticketRows(stage, paid, isRobuxOrder(embed), Boolean(entry.onHold), true),
+      components: ticketRows(stage, paid, isRobuxOrder(embed), Boolean(entry.onHold), true, isGiftCardOrder(embed)),
     });
 
     await refreshQueue(interaction.guild);

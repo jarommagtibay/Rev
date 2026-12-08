@@ -9,12 +9,12 @@ const { TOKEN, CLIENT_ID, GUILD_ID, STAFF_ROLE_ID, AUDIT_CHANNEL_ID } = require(
 const client = require('./core/client');
 const { data, saveData } = require('./core/data');
 const { refreshQueue, removeFromQueue } = require('./core/queue');
-const { EPHEMERAL, isStaff } = require('./core/helpers');
+const { EPHEMERAL, isStaff, orderLabel } = require('./core/helpers');
 const { extractReceiptDetails, comparePaymentPrice, normalizeRefNumber } = require('./core/receiptScanner');
 const { analyzeReceiptForensics } = require('./core/receiptForensics');
 const { checkUnvouchedInterval } = require('./core/unvouched');
 const { repositionSticky, clearSticky } = require('./core/sticky');
-const { setPaymentProgressField } = require('./core/ticket');
+const { setPaymentProgressField, postTipThankYou } = require('./core/ticket');
 
 // Fail fast if critical config is missing
 const required = { TOKEN, CLIENT_ID, GUILD_ID, STAFF_ROLE_ID };
@@ -178,6 +178,10 @@ client.once(Events.ClientReady, async (c) => {
 // If a ticket channel is deleted (closed or manually), remove it from the queue
 client.on(Events.ChannelDelete, async (channel) => {
   clearSticky(channel.id);
+  if (data.giftCardCodes && data.giftCardCodes[channel.id]) {
+    delete data.giftCardCodes[channel.id];
+    saveData();
+  }
   if (removeFromQueue(channel.id)) {
     await refreshQueue(channel.guild);
   }
@@ -581,7 +585,7 @@ client.on(Events.MessageCreate, async (message) => {
                     ? `• **Price Comparison:** ✅ **Split Payment Complete (${paymentCount} transfers = Paid in Full)**`
                     : `• **Price Comparison:** ✅ **Exact Match (Paid in Full)**`;
                 } else if (comparison.status === 'overpaid') {
-                  comparisonLine = `• **Price Comparison:** ℹ️ **Overpaid (+₱${comparison.excess.toFixed(2)})**`;
+                  comparisonLine = `• **Price Comparison:** 💝 **Overpaid (+₱${comparison.excess.toFixed(2)} Tip!)**`;
                 }
 
                 const splitSummaryLine =
@@ -727,6 +731,26 @@ client.on(Events.MessageCreate, async (message) => {
         });
       } else if (receiptComparison && (receiptComparison.status === 'match' || receiptComparison.status === 'overpaid')) {
         const isSplitComplete = transferCount > 1;
+        const isTip = receiptComparison.status === 'overpaid' && receiptComparison.excess >= 0.01;
+        if (isTip) {
+          const alreadyTipped = Number(entry?.tipLoggedAmount) || 0;
+          const newTip = Math.round((receiptComparison.excess - alreadyTipped) * 100) / 100;
+          if (newTip >= 0.01) {
+            if (entry) {
+              entry.tipLoggedAmount = receiptComparison.excess;
+              saveData();
+            }
+            postTipThankYou({
+              userId: entry?.userId || message.author.id,
+              orderId: entry?.orderId,
+              itemText: entry ? orderLabel(entry) : scanResult.provider,
+              orderTotal: expectedPriceVal,
+              paidTotal: totalPaidVal,
+              tipAmount: newTip,
+              ticketChannel: message.channel,
+            }).catch(() => {});
+          }
+        }
         await message.channel.send({
           embeds: [
             new EmbedBuilder()
@@ -740,10 +764,11 @@ client.on(Events.MessageCreate, async (message) => {
                 (isSplitComplete
                   ? `Transfer #${transferCount} received — your payments now cover the full order total!\n\n` +
                     `• **This Transfer:** **${scanResult.amount || 'Amount N/A'}**\n` +
-                    `• **Total Paid:** **₱${Number(totalPaidVal).toFixed(2)}** / **₱${Number(expectedPriceVal).toFixed(2)}** (${transferCount} transfers ✅)\n`
+                    `• **Total Paid:** **₱${Number(totalPaidVal).toFixed(2)}** / **₱${Number(expectedPriceVal).toFixed(2)}** (${transferCount} transfers ✅${isTip ? ` • +₱${receiptComparison.excess.toFixed(2)} Tip 💝` : ''})\n`
                   : `Receipt screenshot received:\n\n` +
-                    `• **Amount Detected:** **${scanResult.amount || 'Amount N/A'}** (${receiptComparison.status === 'overpaid' ? `✅ Covers total (+₱${receiptComparison.excess.toFixed(2)})` : '✅ Matches order total'})\n`) +
+                    `• **Amount Detected:** **${scanResult.amount || 'Amount N/A'}** (${isTip ? `✅ Covers total (+₱${receiptComparison.excess.toFixed(2)} counted as Tip 💝)` : '✅ Matches order total'})\n`) +
                 (scanResult.refNo ? `• **Ref No:** \`${scanResult.refNo}\`\n\n` : '\n') +
+                (isTip ? `💝 *Thank you for the **₱${receiptComparison.excess.toFixed(2)}** tip!*\n\n` : '') +
                 `Staff has been notified to verify your payment. Please wait a moment while we process your order!`
               )
               .setTimestamp(),
