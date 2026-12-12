@@ -365,8 +365,9 @@ function buildStaffHelpEmbed() {
       {
         name: '🔍  AI, Lookup & Receipt Tools',
         value:
-          '• `/config <view|set> [stock] [subseller_stock] [rate] [express] [lowstock] [reserved]` — View or update all shop/sub-seller config live\n' +
+          '• `/config <view|set> [stock] [subseller_stock] [subseller] [rate] [express] [lowstock] [reserved]` — View or update all shop/sub-seller config live\n' +
           '• `/subseller [seller] [payout] [note]` — Forward buyer username, account name, Robux & price to sub-seller channel\n' +
+          '• `/mystock <view|set|add|remove>` — Sub-sellers manage their own personal Robux stock\n' +
           '• `/find [order] [user] [robloxname]` — Look up orders, receipts, and customer details\n' +
           '• `/searchlogs <query>` — Search closed ticket transcripts using natural language\n' +
           '• `/handoff [public]` — Generate a 4-line staff handoff summary of the current ticket\n' +

@@ -14,11 +14,19 @@ const {
   TextInputBuilder,
   TextInputStyle,
 } = require('discord.js');
-const { COLOR, SUB_SELLER_CHANNEL_ID, SUB_SELLER_ROLE_ID, AUDIT_CHANNEL_ID, STAFF_ROLE_ID } = require('../config');
+const { COLOR, CURRENCY, SUB_SELLER_CHANNEL_ID, SUB_SELLER_ROLE_ID, AUDIT_CHANNEL_ID, STAFF_ROLE_ID } = require('../config');
 const client = require('../core/client');
-const { data, saveData, formatPeso, orderPriceText } = require('../core/data');
+const {
+  data,
+  saveData,
+  formatPeso,
+  formatPrice,
+  orderPriceText,
+  getSubSellerBalances,
+  setSubSellerBalance,
+} = require('../core/data');
 const { EPHEMERAL, isStaff, orderLabel } = require('../core/helpers');
-const { refreshQueue } = require('../core/queue');
+const { refreshQueue, availableSubSellerStock, reservedSubSellerStock } = require('../core/queue');
 const { isPaid, stageFromEmbed } = require('../core/ticket');
 const { markSent, PAYMENT_REQUIRED_MESSAGE } = require('../core/orderActions');
 const { postStockBoard } = require('./stock');
@@ -81,6 +89,51 @@ const commands = [
         .setRequired(false)
         .setMinValue(0)
     ),
+  new SlashCommandBuilder()
+    .setName('mystock')
+    .setDescription('Sub-sellers & staff: view or update your available Robux stock')
+    .addSubcommand((sub) =>
+      sub.setName('view').setDescription('View your Robux stock and sub-seller pool total')
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('set')
+        .setDescription('Set your available Robux stock')
+        .addIntegerOption((o) =>
+          o
+            .setName('amount')
+            .setDescription('Exact Robux stock you currently have available')
+            .setRequired(true)
+            .setMinValue(0)
+            .setMaxValue(10000000)
+        )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('add')
+        .setDescription('Add Robux to your current sub-seller stock')
+        .addIntegerOption((o) =>
+          o
+            .setName('amount')
+            .setDescription('Robux amount to add')
+            .setRequired(true)
+            .setMinValue(1)
+            .setMaxValue(10000000)
+        )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('remove')
+        .setDescription('Subtract Robux from your current sub-seller stock')
+        .addIntegerOption((o) =>
+          o
+            .setName('amount')
+            .setDescription('Robux amount to subtract')
+            .setRequired(true)
+            .setMinValue(1)
+            .setMaxValue(10000000)
+        )
+    ),
 ];
 
 function cleanFieldValue(val) {
@@ -89,8 +142,22 @@ function cleanFieldValue(val) {
     .trim();
 }
 
-async function resolveTicketDetails(interaction) {
-  const channel = interaction.channel;
+async function resolveTicketDetails(channel) {
+  if (!channel) {
+    return {
+      isTicket: false,
+      entry: null,
+      mainMsgId: null,
+      embed: null,
+      orderId: 'MANUAL',
+      accountName: '',
+      username: '',
+      amount: 0,
+      itemText: '',
+      priceValue: null,
+      priceText: '',
+    };
+  }
   const isTicket = (channel.topic || '').startsWith('ticket:');
   const entry = data.queue.find((e) => e.channelId === channel.id) || null;
   const logEntry = !entry ? (data.ordersLog || []).find((o) => o.channelId === channel.id) || null : null;
@@ -203,10 +270,17 @@ async function resolveTicketDetails(interaction) {
 
 function buildSubSellerEmbed(record) {
   const isDelivered = record.status === 'delivered';
+  const isClaimed = !isDelivered && Boolean(record.claimedById);
   const payoutText =
     typeof record.payout === 'number'
       ? formatPeso(record.payout)
       : record.priceText || formatPeso(record.priceValue || 0);
+
+  const statusText = isDelivered
+    ? `Sent by <@${record.deliveredById}>`
+    : isClaimed
+    ? `Claimed by <@${record.claimedById}> — In Progress`
+    : 'Pending Delivery';
 
   const lines = [
     `• **Order ID:** \`#${record.orderId}\``,
@@ -215,15 +289,23 @@ function buildSubSellerEmbed(record) {
     `• **Order Price:** **${record.priceText || formatPeso(record.priceValue || 0)}**`,
     typeof record.payout === 'number' ? `• **Sub-Seller Payout:** **${payoutText}**` : null,
     record.subSellerId ? `• **Assigned Sub-Seller:** <@${record.subSellerId}>` : null,
+    isClaimed ? `• **Claimed By:** <@${record.claimedById}>` : null,
     `• **Stock Source:** ${record.useShopStock ? 'Shop Stock' : 'Sub-Seller Stock (Shop stock not deducted)'}`,
     record.note ? `• **Note:** ${record.note}` : null,
     `• **Forwarded by:** <@${record.forwardedById}>`,
-    `• **Status:** ${isDelivered ? `Delivered by <@${record.deliveredById}>` : 'Pending Delivery'}`,
+    `• **Status:** ${statusText}`,
   ].filter(Boolean);
 
+  const embedColor = isDelivered ? 0x00c853 : isClaimed ? 0xff9900 : COLOR;
+  const embedTitle = isDelivered
+    ? `Sub-Seller Order Sent (#${record.orderId})`
+    : isClaimed
+    ? `Sub-Seller Order Claimed (#${record.orderId})`
+    : `Sub-Seller Order (#${record.orderId})`;
+
   const embed = new EmbedBuilder()
-    .setColor(isDelivered ? 0x00c853 : COLOR)
-    .setTitle(isDelivered ? `Sub-Seller Order Delivered (#${record.orderId})` : `Sub-Seller Order (#${record.orderId})`)
+    .setColor(embedColor)
+    .setTitle(embedTitle)
     .setDescription(lines.join('\n'))
     .addFields(
       {
@@ -243,17 +325,27 @@ function buildSubSellerEmbed(record) {
   return embed;
 }
 
-function buildSubSellerButtons(recordId, delivered = false) {
+function buildSubSellerButtons(recordOrId, delivered = false) {
+  const isObj = recordOrId && typeof recordOrId === 'object';
+  const recordId = isObj ? recordOrId.id : recordOrId;
+  const isDelivered = isObj ? recordOrId.status === 'delivered' : Boolean(delivered);
+  const isClaimed = isObj ? !isDelivered && Boolean(recordOrId.claimedById) : false;
+
   return new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId(`subseller_copy:${recordId}`)
       .setLabel('Copy Info')
       .setStyle(ButtonStyle.Primary),
     new ButtonBuilder()
+      .setCustomId(`subseller_claim:${recordId}`)
+      .setLabel(isClaimed ? 'Unclaim' : 'Claim')
+      .setStyle(isClaimed ? ButtonStyle.Secondary : ButtonStyle.Secondary)
+      .setDisabled(isDelivered),
+    new ButtonBuilder()
       .setCustomId(`subseller_sent:${recordId}`)
       .setLabel('Sent')
       .setStyle(ButtonStyle.Success)
-      .setDisabled(delivered)
+      .setDisabled(isDelivered)
   );
 }
 
@@ -299,6 +391,150 @@ async function fetchTargetTicketMessage(record) {
   return { ticketChannel, mainMsg, entry };
 }
 
+async function forwardTicketToSubSeller(channel, forwardedByUser, opts = {}) {
+  if (!SUB_SELLER_CHANNEL_ID) {
+    return { error: '⚠️ `SUB_SELLER_CHANNEL_ID` is not configured.' };
+  }
+
+  const {
+    sellerUser = null,
+    payoutOpt = null,
+    noteOpt = '',
+    useShopStock = false,
+    usernameOpt = '',
+    accountNameOpt = '',
+    robuxOpt = null,
+    priceOpt = null,
+  } = opts;
+
+  const resolved = await resolveTicketDetails(channel);
+
+  const username = usernameOpt || resolved.username;
+  const accountName = accountNameOpt || resolved.accountName || username;
+  const amount = robuxOpt || resolved.amount;
+  const itemText = robuxOpt
+    ? `${robuxOpt.toLocaleString()} Robux`
+    : resolved.itemText || (amount > 0 ? `${amount.toLocaleString()} Robux` : '');
+  const priceValue = priceOpt !== null ? priceOpt : resolved.priceValue;
+  const priceText = priceValue !== null && !isNaN(priceValue) ? formatPeso(priceValue) : resolved.priceText;
+
+  if (!username || !itemText || !priceText) {
+    return {
+      error:
+        '⚠️ Missing buyer details. Run `/subseller` inside a ticket channel, or provide `username`, `robux`, and `price` manually.',
+    };
+  }
+
+  const subChannel = await client.channels.fetch(SUB_SELLER_CHANNEL_ID).catch(() => null);
+  if (!subChannel) {
+    return {
+      error: `⚠️ Could not access the sub-seller channel (<#${SUB_SELLER_CHANNEL_ID}>). Check the channel ID and bot permissions.`,
+    };
+  }
+
+  const recordId = `${resolved.isTicket && channel ? channel.id : 'manual'}_${Date.now().toString(36)}`;
+  const record = {
+    id: recordId,
+    orderId: resolved.orderId,
+    ticketChannelId: resolved.isTicket && channel ? channel.id : null,
+    ticketMessageId: resolved.mainMsgId || null,
+    username,
+    accountName,
+    amount: amount || 0,
+    itemText,
+    priceValue: priceValue || 0,
+    priceText,
+    payout: payoutOpt !== null ? payoutOpt : null,
+    note: noteOpt,
+    subSellerId: sellerUser ? sellerUser.id : null,
+    subSellerName: sellerUser ? sellerUser.username : null,
+    claimedById: null,
+    claimedByName: null,
+    useShopStock,
+    forwardedById: forwardedByUser.id,
+    forwardedByName: forwardedByUser.username,
+    status: 'pending',
+    deliveredById: null,
+    deliveredAt: null,
+    channelId: subChannel.id,
+    messageId: null,
+    createdAt: Date.now(),
+  };
+
+  const embed = buildSubSellerEmbed(record);
+  const row = buildSubSellerButtons(record);
+
+  const pingContent = sellerUser
+    ? `${sellerUser} — New order ready for fulfillment:`
+    : SUB_SELLER_ROLE_ID
+    ? `<@&${SUB_SELLER_ROLE_ID}> — New order ready for fulfillment:`
+    : undefined;
+
+  const payload = {
+    content: pingContent,
+    embeds: [embed],
+    components: [row],
+    allowedMentions: sellerUser
+      ? { users: [sellerUser.id] }
+      : SUB_SELLER_ROLE_ID
+      ? { roles: [SUB_SELLER_ROLE_ID] }
+      : { parse: [] },
+  };
+
+  let sentMsg;
+  try {
+    sentMsg = await subChannel.send(payload);
+  } catch (err) {
+    console.error('[subseller] Failed to post to sub-seller channel:', err);
+    return {
+      error: `⚠️ Could not post to <#${SUB_SELLER_CHANNEL_ID}>. Make sure I have **Send Messages** and **Embed Links** permissions there.`,
+    };
+  }
+
+  record.messageId = sentMsg.id;
+  if (!data.subSellerOrders || typeof data.subSellerOrders !== 'object') {
+    data.subSellerOrders = {};
+  }
+  data.subSellerOrders[recordId] = record;
+
+  const keys = Object.keys(data.subSellerOrders);
+  if (keys.length > 500) {
+    for (const oldKey of keys.slice(0, keys.length - 500)) {
+      delete data.subSellerOrders[oldKey];
+    }
+  }
+
+  let stockNote = '';
+  if (resolved.entry && !useShopStock) {
+    resolved.entry.isSubSeller = true;
+    if (sellerUser) {
+      resolved.entry.subSellerId = sellerUser.id;
+      resolved.entry.subSellerName = sellerUser.username;
+    }
+    resolved.entry.subSellerPayout = payoutOpt !== null ? payoutOpt : null;
+    resolved.entry.subSellerRecordId = recordId;
+    stockNote = '\n• Shop stock reservation released (`data.stock` will not be deducted on Sent/Complete).';
+  }
+  saveData();
+
+  if (resolved.entry && !useShopStock && channel && channel.guild) {
+    await refreshQueue(channel.guild).catch(() => {});
+    postStockBoard().catch(() => {});
+  }
+
+  const unpaidWarning =
+    resolved.embed && !isPaid(EmbedBuilder.from(resolved.embed))
+      ? '\n• ⚠️ Payment is not marked Received in this ticket yet — click **Payment Received** so the sub-seller can use **Sent**.'
+      : '';
+
+  return {
+    record,
+    sentMsg,
+    stockNote,
+    unpaidWarning,
+  };
+}
+
 async function runSubSellerCommand(interaction) {
   if (!isStaff(interaction.member)) {
     return interaction.reply({
@@ -325,131 +561,114 @@ async function runSubSellerCommand(interaction) {
 
   await interaction.deferReply({ flags: EPHEMERAL });
 
-  const resolved = await resolveTicketDetails(interaction);
-
-  const username = usernameOpt || resolved.username;
-  const accountName = accountNameOpt || resolved.accountName || username;
-  const amount = robuxOpt || resolved.amount;
-  const itemText = robuxOpt ? `${robuxOpt.toLocaleString()} Robux` : resolved.itemText || (amount > 0 ? `${amount.toLocaleString()} Robux` : '');
-  const priceValue = priceOpt !== null ? priceOpt : resolved.priceValue;
-  const priceText = priceValue !== null && !isNaN(priceValue) ? formatPeso(priceValue) : resolved.priceText;
-
-  if (!username || !itemText || !priceText) {
-    return interaction.editReply({
-      content:
-        '⚠️ Missing buyer details. Run `/subseller` inside a ticket channel, or provide `username`, `robux`, and `price` manually.',
-    });
-  }
-
-  const subChannel = await client.channels.fetch(SUB_SELLER_CHANNEL_ID).catch(() => null);
-  if (!subChannel) {
-    return interaction.editReply({
-      content: `⚠️ Could not access the sub-seller channel (<#${SUB_SELLER_CHANNEL_ID}>). Check the channel ID and bot permissions.`,
-    });
-  }
-
-  const recordId = `${resolved.isTicket ? interaction.channel.id : 'manual'}_${Date.now().toString(36)}`;
-  const record = {
-    id: recordId,
-    orderId: resolved.orderId,
-    ticketChannelId: resolved.isTicket ? interaction.channel.id : null,
-    ticketMessageId: resolved.mainMsgId || null,
-    username,
-    accountName,
-    amount: amount || 0,
-    itemText,
-    priceValue: priceValue || 0,
-    priceText,
-    payout: payoutOpt !== null ? payoutOpt : null,
-    note: noteOpt,
-    subSellerId: sellerUser ? sellerUser.id : null,
-    subSellerName: sellerUser ? sellerUser.username : null,
+  const res = await forwardTicketToSubSeller(interaction.channel, interaction.user, {
+    sellerUser,
+    payoutOpt,
+    noteOpt,
     useShopStock,
-    forwardedById: interaction.user.id,
-    forwardedByName: interaction.user.username,
-    status: 'pending',
-    deliveredById: null,
-    deliveredAt: null,
-    channelId: subChannel.id,
-    messageId: null,
-    createdAt: Date.now(),
-  };
+    usernameOpt,
+    accountNameOpt,
+    robuxOpt,
+    priceOpt,
+  });
 
-  const embed = buildSubSellerEmbed(record);
-  const row = buildSubSellerButtons(recordId, false);
-
-  const pingContent = sellerUser
-    ? `${sellerUser} — New order ready for fulfillment:`
-    : SUB_SELLER_ROLE_ID
-    ? `<@&${SUB_SELLER_ROLE_ID}> — New order ready for fulfillment:`
-    : undefined;
-
-  const payload = {
-    content: pingContent,
-    embeds: [embed],
-    components: [row],
-    allowedMentions: sellerUser
-      ? { users: [sellerUser.id] }
-      : SUB_SELLER_ROLE_ID
-      ? { roles: [SUB_SELLER_ROLE_ID] }
-      : { parse: [] },
-  };
-
-  let sentMsg;
-  try {
-    sentMsg = await subChannel.send(payload);
-  } catch (err) {
-    console.error('[subseller] Failed to post to sub-seller channel:', err);
-    return interaction.editReply({
-      content: `⚠️ Could not post to <#${SUB_SELLER_CHANNEL_ID}>. Make sure I have **Send Messages** and **Embed Links** permissions there.`,
-    });
+  if (res.error) {
+    return interaction.editReply({ content: res.error });
   }
 
-  record.messageId = sentMsg.id;
-  if (!data.subSellerOrders || typeof data.subSellerOrders !== 'object') {
-    data.subSellerOrders = {};
-  }
-  data.subSellerOrders[recordId] = record;
-
-  // Trim old records if the object grows large
-  const keys = Object.keys(data.subSellerOrders);
-  if (keys.length > 500) {
-    for (const oldKey of keys.slice(0, keys.length - 500)) {
-      delete data.subSellerOrders[oldKey];
-    }
-  }
-
-  let stockNote = '';
-  if (resolved.entry && !useShopStock) {
-    resolved.entry.isSubSeller = true;
-    resolved.entry.subSellerId = sellerUser ? sellerUser.id : null;
-    resolved.entry.subSellerName = sellerUser ? sellerUser.username : null;
-    resolved.entry.subSellerPayout = payoutOpt !== null ? payoutOpt : null;
-    resolved.entry.subSellerRecordId = recordId;
-    stockNote = '\n• Shop stock reservation released (`data.stock` will not be deducted on Sent/Complete).';
-  }
-  saveData();
-
-  if (resolved.entry && !useShopStock) {
-    await refreshQueue(interaction.guild).catch(() => {});
-    postStockBoard().catch(() => {});
-  }
-
-  const unpaidWarning =
-    resolved.embed && !isPaid(EmbedBuilder.from(resolved.embed))
-      ? '\n• ⚠️ Payment is not marked Received in this ticket yet — click **Payment Received** so the sub-seller can use **Sent**.'
-      : '';
-
+  const { record, sentMsg, stockNote, unpaidWarning } = res;
   return interaction.editReply({
     content:
       `Sent order **#${record.orderId}** to <#${SUB_SELLER_CHANNEL_ID}> ([Jump to Message](${sentMsg.url})).\n` +
-      `• **Username:** \`${username}\`\n` +
-      `• **Account Name:** \`${accountName}\`\n` +
-      `• **Item:** **${itemText}** — **${priceText}**` +
+      `• **Username:** \`${record.username}\`\n` +
+      `• **Account Name:** \`${record.accountName}\`\n` +
+      `• **Item:** **${record.itemText}** — **${record.priceText}**` +
       (payoutOpt !== null ? ` *(Payout: ${formatPeso(payoutOpt)})*` : '') +
       stockNote +
       unpaidWarning,
   });
+}
+
+async function runMyStockCommand(interaction) {
+  const authorized = isAuthorizedSubSeller(interaction.member, interaction.user.id, null);
+  if (!authorized) {
+    return interaction.reply({
+      content: 'Only sub-sellers or staff can use `/mystock`.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  const sub = interaction.options.getSubcommand();
+  const existing = (data.subSellerBalances && data.subSellerBalances[interaction.user.id]) || null;
+  const currentOwn = existing ? Math.max(0, Number(existing.stock) || 0) : 0;
+
+  if (sub === 'set' || sub === 'add' || sub === 'remove') {
+    const amt = interaction.options.getInteger('amount');
+    let nextStock = currentOwn;
+    if (sub === 'set') nextStock = amt;
+    else if (sub === 'add') nextStock = currentOwn + amt;
+    else if (sub === 'remove') nextStock = Math.max(0, currentOwn - amt);
+
+    setSubSellerBalance(interaction.user.id, interaction.user.username, nextStock);
+    postStockBoard().catch(() => {});
+
+    const valueNote = data.rate > 0 ? ` (${formatPrice(nextStock)} at shop rate ${CURRENCY}${data.rate}/100 R$)` : '';
+    return interaction.reply({
+      content:
+        `Updated your sub-seller stock: \`${currentOwn.toLocaleString()} R$\` ➔ **\`${nextStock.toLocaleString()} R$\`**${valueNote}.\n` +
+        `• **Total Sub-Seller Stock:** **${(data.subSellerStock || 0).toLocaleString()} R$** *(${availableSubSellerStock().toLocaleString()} R$ available)*`,
+      flags: EPHEMERAL,
+    });
+  }
+
+  // sub === 'view'
+  const balances = getSubSellerBalances();
+  const totalSub = data.subSellerStock || 0;
+  const availSub = availableSubSellerStock();
+  const reservedSub = reservedSubSellerStock();
+  const pool = Math.max(0, Number(data.subSellerPoolStock) || 0);
+
+  const ownValue = data.rate > 0 ? ` (${formatPrice(currentOwn)} at ${CURRENCY}${data.rate}/100 R$)` : '';
+  const embed = new EmbedBuilder()
+    .setColor(COLOR)
+    .setTitle('Sub-Seller Stock Overview')
+    .addFields(
+      {
+        name: 'Your Stock',
+        value: `**${currentOwn.toLocaleString()} R$**${ownValue}`,
+        inline: true,
+      },
+      {
+        name: 'Total Sub-Seller Stock',
+        value:
+          reservedSub > 0
+            ? `**${availSub.toLocaleString()} R$** free *(${reservedSub.toLocaleString()} reserved • ${totalSub.toLocaleString()} total)*`
+            : `**${totalSub.toLocaleString()} R$**`,
+        inline: true,
+      },
+      {
+        name: 'Current Shop Rate',
+        value: `**${CURRENCY}${data.rate || 0}** / 100 Robux`,
+        inline: true,
+      }
+    )
+    .setTimestamp();
+
+  if (isStaff(interaction.member)) {
+    const lines = balances
+      .filter((b) => (Number(b.stock) || 0) > 0)
+      .map((b) => `• <@${b.userId}>: **${Number(b.stock).toLocaleString()} R$**`);
+    if (pool > 0) {
+      lines.push(`• *General / Unassigned Pool:* **${pool.toLocaleString()} R$**`);
+    }
+    embed.addFields({
+      name: 'Per-Sub-Seller Breakdown (Staff)',
+      value: lines.length > 0 ? lines.join('\n').slice(0, 1024) : 'No sub-seller stock set yet.',
+      inline: false,
+    });
+  }
+
+  return interaction.reply({ embeds: [embed], flags: EPHEMERAL });
 }
 
 async function handleCopyInfo(interaction) {
@@ -522,7 +741,7 @@ async function completeSubSellerCard(interaction, record, proofAttachment = null
   saveData();
 
   const updatedEmbed = buildSubSellerEmbed(record);
-  const updatedRow = buildSubSellerButtons(record.id, true);
+  const updatedRow = buildSubSellerButtons(record);
 
   let proofFile = null;
   const subPayload = { embeds: [updatedEmbed], components: [updatedRow] };
@@ -622,7 +841,12 @@ async function handleSentButton(interaction) {
     });
   }
 
-  if (record.ticketChannelId) {
+  if (record.claimedById && record.claimedById !== interaction.user.id && !isStaff(interaction.member)) {
+    return interaction.reply({
+      content: `This order is currently claimed by <@${record.claimedById}> (@${record.claimedByName || 'sub-seller'}).`,
+      flags: EPHEMERAL,
+    });
+  }
     const check = await fetchTargetTicketMessage(record);
     if (check.error) {
       return interaction.reply({ content: `⚠️ ${check.error}`, flags: EPHEMERAL });
@@ -645,6 +869,12 @@ async function handleSentButton(interaction) {
     if (record.ticketChannelId) {
       const target = await fetchTargetTicketMessage(record);
       if (target.error) return interaction.editReply(`⚠️ ${target.error}`);
+      if (target.entry) {
+        target.entry.subSellerId = interaction.user.id;
+        target.entry.subSellerName = interaction.user.username;
+        if (!record.useShopStock) target.entry.isSubSeller = true;
+        saveData();
+      }
       const res = await markSent(target.mainMsg, target.ticketChannel, target.ticketChannel.guild, interaction.user, null);
       if (res && res.error) return interaction.editReply(res.error);
     }
@@ -717,6 +947,13 @@ async function handleSentModal(interaction) {
     });
   }
 
+  if (record.claimedById && record.claimedById !== interaction.user.id && !isStaff(interaction.member)) {
+    return interaction.reply({
+      content: `This order is currently claimed by <@${record.claimedById}> (@${record.claimedByName || 'sub-seller'}).`,
+      flags: EPHEMERAL,
+    });
+  }
+
   let validFiles = [];
   try {
     const files = interaction.fields.getUploadedFiles('subseller_proof');
@@ -755,6 +992,12 @@ async function handleSentModal(interaction) {
     if (target.error) {
       return interaction.editReply(`⚠️ ${target.error}`);
     }
+    if (target.entry) {
+      target.entry.subSellerId = interaction.user.id;
+      target.entry.subSellerName = interaction.user.username;
+      if (!record.useShopStock) target.entry.isSubSeller = true;
+      saveData();
+    }
     const proofs = validFiles.map((a) => ({ url: a.url, name: a.name }));
     const res = await markSent(target.mainMsg, target.ticketChannel, target.ticketChannel.guild, interaction.user, proofs);
     if (res && res.error) {
@@ -771,10 +1014,111 @@ async function handleSentModal(interaction) {
   );
 }
 
+async function handleClaimButton(interaction) {
+  const recordId = interaction.customId.slice('subseller_claim:'.length);
+  const record = data.subSellerOrders && data.subSellerOrders[recordId];
+
+  if (!record) {
+    return interaction.reply({
+      content: 'This sub-seller order record was not found.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  if (!isAuthorizedSubSeller(interaction.member, interaction.user.id, record)) {
+    return interaction.reply({
+      content: 'Only staff or members with the Sub-Seller role can claim this order.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  if (record.status === 'delivered') {
+    return interaction.reply({
+      content: 'This sub-seller order has already been sent.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  if (record.claimedById) {
+    if (record.claimedById === interaction.user.id || isStaff(interaction.member)) {
+      delete record.claimedById;
+      delete record.claimedByName;
+      delete record.claimedAt;
+      saveData();
+      return interaction.update({
+        embeds: [buildSubSellerEmbed(record)],
+        components: [buildSubSellerButtons(record)],
+      });
+    }
+    return interaction.reply({
+      content: `Already claimed by <@${record.claimedById}> (@${record.claimedByName || 'sub-seller'}).`,
+      flags: EPHEMERAL,
+    });
+  }
+
+  record.claimedById = interaction.user.id;
+  record.claimedByName = interaction.user.username;
+  record.claimedAt = Date.now();
+  saveData();
+
+  return interaction.update({
+    embeds: [buildSubSellerEmbed(record)],
+    components: [buildSubSellerButtons(record)],
+  });
+}
+
+async function handleForwardButton(interaction) {
+  if (!isStaff(interaction.member)) {
+    return interaction.reply({
+      content: 'Only staff can forward tickets to sub-sellers.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  const channelId = interaction.customId.slice('forward_subseller:'.length);
+  const targetChannel = await client.channels.fetch(channelId).catch(() => null);
+  if (!targetChannel) {
+    return interaction.reply({
+      content: 'Could not find that ticket channel anymore.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  const existingEntry = data.queue.find((e) => e.channelId === targetChannel.id);
+  if (
+    existingEntry &&
+    existingEntry.subSellerRecordId &&
+    data.subSellerOrders &&
+    data.subSellerOrders[existingEntry.subSellerRecordId]
+  ) {
+    const existingRec = data.subSellerOrders[existingEntry.subSellerRecordId];
+    return interaction.reply({
+      content: `This ticket was already forwarded to <#${SUB_SELLER_CHANNEL_ID}> (**Order #${existingRec.orderId}**).`,
+      flags: EPHEMERAL,
+    });
+  }
+
+  await interaction.deferReply({ flags: EPHEMERAL });
+  const res = await forwardTicketToSubSeller(targetChannel, interaction.user, { useShopStock: false });
+  if (res.error) {
+    return interaction.editReply(res.error);
+  }
+
+  return interaction.editReply(
+    `Forwarded **#${res.record.orderId}** (${res.record.itemText}, \`${res.record.priceText}\`) to <#${SUB_SELLER_CHANNEL_ID}> (${res.subMsg.url}).`
+  );
+}
+
 async function handle(interaction) {
-  if (interaction.isChatInputCommand() && interaction.commandName === 'subseller') {
-    await runSubSellerCommand(interaction);
-    return true;
+  if (interaction.isChatInputCommand()) {
+    if (interaction.commandName === 'subseller') {
+      await runSubSellerCommand(interaction);
+      return true;
+    }
+    if (interaction.commandName === 'mystock') {
+      await runMyStockCommand(interaction);
+      return true;
+    }
   }
 
   if (interaction.isButton()) {
@@ -782,8 +1126,16 @@ async function handle(interaction) {
       await handleCopyInfo(interaction);
       return true;
     }
+    if (interaction.customId.startsWith('subseller_claim:')) {
+      await handleClaimButton(interaction);
+      return true;
+    }
     if (interaction.customId.startsWith('subseller_sent:') || interaction.customId.startsWith('subseller_done:')) {
       await handleSentButton(interaction);
+      return true;
+    }
+    if (interaction.customId.startsWith('forward_subseller:')) {
+      await handleForwardButton(interaction);
       return true;
     }
   }
@@ -805,4 +1157,4 @@ async function handle(interaction) {
   return false;
 }
 
-module.exports = { commands, handle };
+module.exports = { commands, handle, forwardTicketToSubSeller };

@@ -2,14 +2,17 @@
 // payment received, processing, sent (with proof picture)
 const path = require('path');
 const {
+  ActionRowBuilder,
   AttachmentBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   EmbedBuilder,
   FileUploadBuilder,
   LabelBuilder,
   ModalBuilder,
 } = require('discord.js');
 const { COLOR } = require('../config');
-const { data, saveData, formatPrice, formatPeso, recordStaffAction, recordCompletionDuration, recordCompletedOrderFromEntry, recordOcrOutcome, deductGiftCardStock } = require('./data');
+const { data, saveData, formatPrice, formatPeso, recordStaffAction, recordCompletionDuration, recordCompletedOrderFromEntry, recordOcrOutcome, deductGiftCardStock, deductSubSellerStock } = require('./data');
 const M = require('../messages');
 const {
   EPHEMERAL,
@@ -96,6 +99,26 @@ async function markPaymentReceivedUnlocked(message, channel, user) {
       ...fromTemplate(M.paymentReceived, { staff: user.username }),
     })
   );
+
+  if (entry && isRobuxOrder(embed) && !entry.subSellerRecordId) {
+    if (entry.isSubSeller) {
+      try {
+        const { forwardTicketToSubSeller } = require('../features/subseller');
+        const subSellerResult = await forwardTicketToSubSeller(channel, user, { useShopStock: false });
+        if (subSellerResult && !subSellerResult.error) {
+          return { autoForwarded: true, subSellerResult };
+        }
+        return {
+          autoForwardError:
+            (subSellerResult && subSellerResult.error) || 'Could not auto-forward to sub-seller channel.',
+        };
+      } catch (err) {
+        return { autoForwardError: err.message || 'Could not auto-forward to sub-seller channel.' };
+      }
+    }
+    return { canForwardSubSeller: true, channelId: channel.id };
+  }
+
   return {};
 }
 
@@ -171,9 +194,8 @@ async function markSentUnlocked(message, channel, guild, user, proof) {
   let subSellerStockUpdated = false;
   if (usesShopStock) {
     data.stock -= amount;
-  } else if (robux && entry && entry.isSubSeller && (data.subSellerStock || 0) > 0) {
-    data.subSellerStock = Math.max(0, data.subSellerStock - amount);
-    subSellerStockUpdated = true;
+  } else if (robux && entry && entry.isSubSeller) {
+    subSellerStockUpdated = deductSubSellerStock(amount, entry.subSellerId);
   }
   if (entry) {
     if (entry.type === 'giftcard') {
@@ -376,12 +398,35 @@ async function runOrderCommand(interaction) {
   let doneText;
   if (cmd === M.commandNames.paymentreceived) {
     result = await markPaymentReceived(message, interaction.channel, interaction.user);
-    doneText = '✅ Payment marked as received.';
-  } else {
-    result = await markProcessing(message, interaction.channel, interaction.user);
-    doneText = '⏳ Order marked as processing.';
+    if (result.error) return interaction.editReply(result.error);
+    if (result.autoForwarded && result.subSellerResult) {
+      return interaction.editReply(
+        `✅ Payment marked as received.\nAuto-forwarded sub-seller order **#${result.subSellerResult.record.orderId}** to ${result.subSellerResult.subMsg.url}.`
+      );
+    }
+    if (result.autoForwardError) {
+      return interaction.editReply(
+        `✅ Payment marked as received.\n⚠️ Sub-seller auto-forward failed: ${result.autoForwardError}`
+      );
+    }
+    if (result.canForwardSubSeller) {
+      const forwardRow = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`forward_subseller:${result.channelId}`)
+          .setLabel('Forward to Sub-Seller')
+          .setStyle(ButtonStyle.Primary)
+      );
+      return interaction.editReply({
+        content:
+          '✅ Payment marked as received.\nNeed a sub-seller to handle this order? Click below to post it to the sub-seller channel.',
+        components: [forwardRow],
+      });
+    }
+    return interaction.editReply('✅ Payment marked as received.');
   }
 
+  result = await markProcessing(message, interaction.channel, interaction.user);
+  doneText = '⏳ Order marked as processing.';
   return interaction.editReply(result.error || doneText);
 }
 

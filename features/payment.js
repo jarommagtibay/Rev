@@ -1,7 +1,14 @@
 // Payment: Payment Received button, /paymentreceived, and the Pay to ... QR buttons
 const fs = require('fs');
 const path = require('path');
-const { AttachmentBuilder, EmbedBuilder, SlashCommandBuilder } = require('discord.js');
+const {
+  ActionRowBuilder,
+  AttachmentBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  EmbedBuilder,
+  SlashCommandBuilder,
+} = require('discord.js');
 const { COLOR, CURRENCY, QR_FILES, QR_NAMES, QR_LABELS, QR_DETAILS } = require('../config');
 const M = require('../messages');
 const { data, saveData, formatPeso, orderPriceText, recordOcrOutcome } = require('../core/data');
@@ -56,8 +63,37 @@ async function paymentReceivedButton(interaction) {
     interaction.channel,
     interaction.user
   );
+  if (result.error) {
+    return interaction.followUp({ content: result.error, flags: EPHEMERAL });
+  }
+  if (result.autoForwarded && result.subSellerResult) {
+    return interaction.followUp({
+      content: `✅ Payment marked as received.\nAuto-forwarded sub-seller order **#${result.subSellerResult.record.orderId}** to ${result.subSellerResult.subMsg.url}.`,
+      flags: EPHEMERAL,
+    });
+  }
+  if (result.autoForwardError) {
+    return interaction.followUp({
+      content: `✅ Payment marked as received.\n⚠️ Sub-seller auto-forward failed: ${result.autoForwardError}`,
+      flags: EPHEMERAL,
+    });
+  }
+  if (result.canForwardSubSeller) {
+    const forwardRow = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`forward_subseller:${result.channelId}`)
+        .setLabel('Forward to Sub-Seller')
+        .setStyle(ButtonStyle.Primary)
+    );
+    return interaction.followUp({
+      content:
+        '✅ Payment marked as received.\nNeed a sub-seller to handle this order? Click below to post it to the sub-seller channel.',
+      components: [forwardRow],
+      flags: EPHEMERAL,
+    });
+  }
   await interaction.followUp({
-    content: result.error || '✅ Payment marked as received.',
+    content: '✅ Payment marked as received.',
     flags: EPHEMERAL,
   });
 }

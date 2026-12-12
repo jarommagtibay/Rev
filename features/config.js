@@ -1,7 +1,17 @@
 // /config -> Staff only: configure shop stock, sub-seller stock, rate, express fee, low-stock threshold, reserved stock, and gift cards
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, SlashCommandBuilder } = require('discord.js');
 const { COLOR, CURRENCY, STOCK_CHANNEL_ID } = require('../config');
-const { data, saveData, formatPeso, getExpressFee, getLowStockThreshold, upsertGiftCard } = require('../core/data');
+const {
+  data,
+  saveData,
+  formatPeso,
+  getExpressFee,
+  getLowStockThreshold,
+  upsertGiftCard,
+  getSubSellerBalances,
+  setSubSellerBalance,
+  setSubSellerPoolStock,
+} = require('../core/data');
 const {
   availableStock,
   queueReservedStock,
@@ -38,6 +48,12 @@ const commands = [
             .setRequired(false)
             .setMinValue(0)
             .setMaxValue(10000000)
+        )
+        .addUserOption((o) =>
+          o
+            .setName('subseller')
+            .setDescription('Optional sub-seller user to set subseller_stock for')
+            .setRequired(false)
         )
         .addNumberOption((o) =>
           o
@@ -106,10 +122,18 @@ async function runConfigView(interaction) {
   const subTotal = data.subSellerStock || 0;
   const subAvail = availableSubSellerStock();
   const subReserved = reservedSubSellerStock();
-  const subValueText =
+  const balances = getSubSellerBalances().filter((b) => b.stock > 0);
+  const poolStock = Math.max(0, data.subSellerPoolStock || 0);
+  let subValueText =
     subReserved > 0
       ? `**${subTotal.toLocaleString()} R$** *(${subAvail.toLocaleString()} R$ free • ${subReserved.toLocaleString()} R$ reserved)*`
       : `**${subTotal.toLocaleString()} R$**`;
+  if (balances.length > 0) {
+    const lines = balances.slice(0, 6).map((b) => `• <@${b.userId}>: **${b.stock.toLocaleString()} R$**`);
+    if (balances.length > 6) lines.push(`• *+${balances.length - 6} more*`);
+    if (poolStock > 0) lines.push(`• Pool: **${poolStock.toLocaleString()} R$**`);
+    subValueText += `\n${lines.join('\n')}`;
+  }
 
   const embed = new EmbedBuilder()
     .setColor(COLOR)
@@ -161,6 +185,7 @@ async function runConfigView(interaction) {
 async function runConfigSet(interaction) {
   const newStock = interaction.options.getInteger('stock');
   const newSubSellerStock = interaction.options.getInteger('subseller_stock');
+  const targetSubSeller = interaction.options.getUser('subseller');
   const newRate = interaction.options.getNumber('rate');
   const newExpress = interaction.options.getNumber('express');
   const newLowStock = interaction.options.getNumber('lowstock');
@@ -168,6 +193,13 @@ async function runConfigSet(interaction) {
   const itemName = interaction.options.getString('item');
   const itemPrice = interaction.options.getNumber('item_price');
   const itemNote = interaction.options.getString('item_note');
+
+  if (targetSubSeller !== null && newSubSellerStock === null) {
+    return interaction.reply({
+      content: '⚠️ Please provide `subseller_stock` along with `subseller` to set that sub-seller\'s stock.',
+      flags: EPHEMERAL,
+    });
+  }
 
   if ((itemName !== null && itemPrice === null) || (itemName === null && itemPrice !== null)) {
     return interaction.reply({
@@ -212,10 +244,17 @@ async function runConfigSet(interaction) {
 
   if (newSubSellerStock !== null) {
     const oldSub = data.subSellerStock || 0;
-    data.subSellerStock = newSubSellerStock;
-    changes.push(
-      `• **Sub-Seller Stock:** \`${oldSub.toLocaleString()} R$\` ➔ **\`${newSubSellerStock.toLocaleString()} R$\`**`
-    );
+    if (targetSubSeller) {
+      const res = setSubSellerBalance(targetSubSeller.id, targetSubSeller.username, newSubSellerStock);
+      changes.push(
+        `• **Sub-Seller (${targetSubSeller.username}):** **\`${newSubSellerStock.toLocaleString()} R$\`** *(Total sub-seller stock: \`${(res ? res.total : data.subSellerStock || 0).toLocaleString()} R$\`)*`
+      );
+    } else {
+      const newTotal = setSubSellerPoolStock(newSubSellerStock);
+      changes.push(
+        `• **Sub-Seller Stock:** \`${oldSub.toLocaleString()} R$\` ➔ **\`${newTotal.toLocaleString()} R$\`**`
+      );
+    }
   }
 
   if (newRate !== null) {

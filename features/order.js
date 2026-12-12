@@ -23,6 +23,7 @@ const {
   getGiftCards,
   findGiftCard,
   deductGiftCardStock,
+  deductSubSellerStock,
 } = require('../core/data');
 const {
   EPHEMERAL,
@@ -543,8 +544,7 @@ async function completeOrder(interaction) {
           });
         }
         data.stock -= amount;
-      } else if ((data.subSellerStock || 0) > 0) {
-        data.subSellerStock = Math.max(0, data.subSellerStock - amount);
+      } else if (deductSubSellerStock(amount, entry && entry.subSellerId)) {
         try {
           require('./stock').postStockBoard().catch(() => {});
         } catch {}

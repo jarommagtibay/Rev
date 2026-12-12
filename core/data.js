@@ -48,6 +48,15 @@ function loadData() {
       giftCardMessageId: d.giftCardMessageId || null,
       savedAccounts: d.savedAccounts && typeof d.savedAccounts === 'object' ? d.savedAccounts : {},
       subSellerOrders: d.subSellerOrders && typeof d.subSellerOrders === 'object' ? d.subSellerOrders : {},
+      subSellerBalances: d.subSellerBalances && typeof d.subSellerBalances === 'object' ? d.subSellerBalances : {},
+      subSellerPoolStock:
+        typeof d.subSellerPoolStock === 'number' && !isNaN(d.subSellerPoolStock)
+          ? Math.max(0, d.subSellerPoolStock)
+          : typeof d.subSellerStock === 'number' &&
+            !isNaN(d.subSellerStock) &&
+            Object.keys(d.subSellerBalances || {}).length === 0
+          ? Math.max(0, d.subSellerStock)
+          : 0,
     };
   } catch (err) {
     // If data.json exists but is broken, keep a copy so it is not overwritten and lost
@@ -94,6 +103,8 @@ function loadData() {
       giftCardMessageId: null,
       savedAccounts: {},
       subSellerOrders: {},
+      subSellerBalances: {},
+      subSellerPoolStock: 0,
     };
   }
 }
@@ -478,6 +489,106 @@ function clearSavedAccount(userId, productKey) {
   return removed;
 }
 
+// ---------- Per-Sub-Seller Robux Stock Balances ----------
+function recomputeSubSellerStock() {
+  const balancesSum = Object.values(data.subSellerBalances || {}).reduce(
+    (sum, b) => sum + Math.max(0, Number(b && b.stock) || 0),
+    0
+  );
+  const pool = Math.max(0, Number(data.subSellerPoolStock) || 0);
+  data.subSellerStock = balancesSum + pool;
+  return data.subSellerStock;
+}
+
+function getSubSellerBalances() {
+  return Object.values(data.subSellerBalances || {})
+    .filter((b) => b && b.userId)
+    .sort((a, b) => (Number(b.stock) || 0) - (Number(a.stock) || 0));
+}
+
+function setSubSellerBalance(userId, username, stock) {
+  if (!userId) return null;
+  if (!data.subSellerBalances || typeof data.subSellerBalances !== 'object') {
+    data.subSellerBalances = {};
+  }
+  const existing = data.subSellerBalances[userId];
+  const cleanStock = Math.max(0, Math.floor(Number(stock) || 0));
+  data.subSellerBalances[userId] = {
+    userId,
+    username: username || (existing && existing.username) || 'SubSeller',
+    stock: cleanStock,
+    updatedAt: Date.now(),
+  };
+  const total = recomputeSubSellerStock();
+  saveData();
+  return { balance: data.subSellerBalances[userId], total };
+}
+
+function setSubSellerPoolStock(totalOrPoolAmount) {
+  const clean = Math.max(0, Math.floor(Number(totalOrPoolAmount) || 0));
+  if (clean === 0) {
+    data.subSellerPoolStock = 0;
+    if (data.subSellerBalances && typeof data.subSellerBalances === 'object') {
+      for (const b of Object.values(data.subSellerBalances)) {
+        if (b) {
+          b.stock = 0;
+          b.updatedAt = Date.now();
+        }
+      }
+    }
+  } else {
+    const balancesSum = Object.values(data.subSellerBalances || {}).reduce(
+      (sum, b) => sum + Math.max(0, Number(b && b.stock) || 0),
+      0
+    );
+    data.subSellerPoolStock = Math.max(0, clean - balancesSum);
+  }
+  const total = recomputeSubSellerStock();
+  saveData();
+  return total;
+}
+
+function deductSubSellerStock(amount, subSellerId = null) {
+  const amt = Math.max(0, Math.floor(Number(amount) || 0));
+  if (amt <= 0) return false;
+  let remaining = amt;
+
+  if (subSellerId && data.subSellerBalances && data.subSellerBalances[subSellerId]) {
+    const b = data.subSellerBalances[subSellerId];
+    const current = Math.max(0, Number(b.stock) || 0);
+    const take = Math.min(current, remaining);
+    b.stock = current - take;
+    b.updatedAt = Date.now();
+    remaining -= take;
+  }
+
+  if (remaining > 0 && (data.subSellerPoolStock || 0) > 0) {
+    const pool = Math.max(0, Number(data.subSellerPoolStock) || 0);
+    const take = Math.min(pool, remaining);
+    data.subSellerPoolStock = pool - take;
+    remaining -= take;
+  }
+
+  if (remaining > 0 && !subSellerId && data.subSellerBalances) {
+    for (const b of Object.values(data.subSellerBalances)) {
+      if (remaining <= 0) break;
+      const cur = Math.max(0, Number(b.stock) || 0);
+      if (cur > 0) {
+        const take = Math.min(cur, remaining);
+        b.stock = cur - take;
+        b.updatedAt = Date.now();
+        remaining -= take;
+      }
+    }
+  }
+
+  recomputeSubSellerStock();
+  saveData();
+  return true;
+}
+
+recomputeSubSellerStock();
+
 module.exports = {
   data,
   saveData,
@@ -508,4 +619,9 @@ module.exports = {
   getSavedAccount,
   saveUserAccount,
   clearSavedAccount,
+  recomputeSubSellerStock,
+  getSubSellerBalances,
+  setSubSellerBalance,
+  setSubSellerPoolStock,
+  deductSubSellerStock,
 };
