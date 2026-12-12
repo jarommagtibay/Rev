@@ -31,9 +31,8 @@ const {
 } = require('../core/ticket');
 const {
   refreshQueue,
-  availableStock,
-  availableSubSellerStock,
   totalAvailableRobux,
+  computeRobuxAllocation,
   notEnoughStockMessage,
 } = require('../core/queue');
 const { logTicketCreated } = require('../core/audit');
@@ -304,9 +303,9 @@ async function openRobuxTicket(interaction, { name, username, amount, promoCode 
     expressNote = ` (+${CURRENCY}${expressFee} Express)`;
   }
 
-  const available = totalAvailableRobux();
-  if (amount > available) {
-    return interaction.reply({ content: notEnoughStockMessage(available), flags: EPHEMERAL });
+  const initialAlloc = computeRobuxAllocation(amount);
+  if (!initialAlloc.enough) {
+    return interaction.reply({ content: notEnoughStockMessage(initialAlloc.available), flags: EPHEMERAL });
   }
 
   await interaction.deferReply({ flags: EPHEMERAL });
@@ -349,6 +348,14 @@ async function openRobuxTicket(interaction, { name, username, amount, promoCode 
       .setFooter({ text: `Order #${orderId} • Rate: ${CURRENCY}${data.rate} per 100 Robux` })
       .setTimestamp();
 
+    if (initialAlloc.isSplitOrder) {
+      embed.addFields({
+        name: '📦  Fulfillment Split',
+        value: `**${initialAlloc.shopAmount.toLocaleString()} R$** from Shop Stock + **${initialAlloc.subSellerAmount.toLocaleString()} R$** from Sub-Seller Stock`,
+        inline: false,
+      });
+    }
+
     if (isExpress) {
       embed.addFields({
         name: '⚡  Priority Level',
@@ -390,14 +397,11 @@ async function openRobuxTicket(interaction, { name, username, amount, promoCode 
   }
 
   // Check stock & promo availability once more right before committing to the queue
-  const availableShopNow = availableStock();
-  const availableSubNow = availableSubSellerStock();
-  const availableNow = Math.max(availableShopNow, availableSubNow);
-  if (amount > availableNow) {
+  const alloc = computeRobuxAllocation(amount);
+  if (!alloc.enough) {
     await channel.delete().catch(() => { });
-    return interaction.editReply(notEnoughStockMessage(availableNow));
+    return interaction.editReply(notEnoughStockMessage(alloc.available));
   }
-  const autoUseSubSeller = amount > availableShopNow && availableSubNow >= amount;
   if (appliedPromo) {
     const promoRecheck = applyPromoDiscount(promoCode, basePrice, interaction.user.id);
     if (promoRecheck.error) {
@@ -424,7 +428,12 @@ async function openRobuxTicket(interaction, { name, username, amount, promoCode 
     expressFee: isExpress ? expressFee : 0,
     promoCode: appliedPromo ? appliedPromo.code : null,
     promoDiscount,
-    isSubSeller: autoUseSubSeller,
+    isSubSeller: alloc.isSubSeller,
+    isSplitOrder: alloc.isSplitOrder,
+    shopAmount: alloc.shopAmount,
+    subSellerAmount: alloc.subSellerAmount,
+    shopSent: false,
+    subSellerSent: false,
   };
 
   // Express orders are placed at the front of the active queue

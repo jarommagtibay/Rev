@@ -164,7 +164,7 @@ function syncOrderAmount(embed, amount, price) {
 }
 
 // Deducts the stock, takes the order out of the queue and posts the Vouch button
-async function markSentUnlocked(message, channel, guild, user, proof) {
+async function markSentUnlocked(message, channel, guild, user, proof, opts = {}) {
   const embed = EmbedBuilder.from(message.embeds[0]);
   const stage = stageFromEmbed(embed);
   if (stage === 'sent' || stage === 'completed') {
@@ -180,22 +180,126 @@ async function markSentUnlocked(message, channel, guild, user, proof) {
   const robux = isRobuxOrder(embed);
   let amount = getAmount(embed);
   const entry = data.queue.find((e) => e.channelId === channel.id);
-  const usesShopStock = robux && !(entry && entry.isSubSeller);
+  const isSplit = Boolean(robux && entry && entry.isSplitOrder && entry.shopAmount > 0 && entry.subSellerAmount > 0);
+  const source = opts.fulfillmentSource || (entry && entry.isSubSeller && !isSplit ? 'subseller' : 'shop');
+  const usesShopStock = robux && !isSplit && !(entry && entry.isSubSeller);
+
   if (robux && entry && entry.amount > 0 && entry.amount !== amount) {
     amount = entry.amount;
     syncOrderAmount(embed, amount, entry.price);
   }
-  if (usesShopStock && amount > data.stock) {
-    return {
-      error: `Not enough stock to send this order. Stock is **${data.stock.toLocaleString()}**, order needs **${amount.toLocaleString()}**. Update it with \`/config set\`.`,
-    };
-  }
+
+  const proofs = Array.isArray(proof) ? proof : proof ? [proof] : [];
 
   let subSellerStockUpdated = false;
-  if (usesShopStock) {
-    data.stock -= amount;
-  } else if (robux && entry && entry.isSubSeller) {
-    subSellerStockUpdated = deductSubSellerStock(amount, entry.subSellerId);
+  if (isSplit) {
+    if (source === 'subseller') {
+      if (entry.subSellerSent) {
+        return { error: `The sub-seller portion (**${entry.subSellerAmount.toLocaleString()} R$**) was already sent.` };
+      }
+      subSellerStockUpdated = deductSubSellerStock(entry.subSellerAmount, entry.subSellerId);
+      entry.subSellerSent = true;
+      entry.subSellerSentAt = Date.now();
+      entry.subSellerStaffId = user.id;
+      entry.subSellerStaffName = user.username;
+    } else {
+      if (entry.shopSent) {
+        return {
+          error: `The shop stock portion (**${entry.shopAmount.toLocaleString()} R$**) was already sent! Waiting for the sub-seller to deliver the remaining **${entry.subSellerAmount.toLocaleString()} R$** in the sub-seller channel.`,
+        };
+      }
+      if (entry.shopAmount > data.stock) {
+        return {
+          error: `Not enough shop stock to send this portion. Stock is **${data.stock.toLocaleString()}**, shop portion needs **${entry.shopAmount.toLocaleString()}**. Update it with \`/config set\`.`,
+        };
+      }
+      data.stock -= entry.shopAmount;
+      entry.shopSent = true;
+      entry.shopSentAt = Date.now();
+      entry.shopStaffId = user.id;
+      entry.shopStaffName = user.username;
+    }
+
+    const bothDone = Boolean(entry.shopSent && entry.subSellerSent);
+    if (!bothDone) {
+      const partAmount = source === 'subseller' ? entry.subSellerAmount : entry.shopAmount;
+      const partLabel = source === 'subseller' ? 'Sub-Seller Stock' : 'Shop Stock';
+      const remainingAmount = source === 'subseller' ? entry.shopAmount : entry.subSellerAmount;
+      const remainingLabel = source === 'subseller' ? 'Shop Stock' : 'Sub-Seller Stock';
+
+      saveData();
+      if (source === 'shop') {
+        checkStockAlerts(data.stock).catch(() => {});
+      } else {
+        postStockBoard().catch(() => {});
+      }
+
+      setStatusField(
+        embed,
+        `1/2 Sent: ${partAmount.toLocaleString()} R$ (${partLabel}) • Waiting ${remainingAmount.toLocaleString()} R$ (${remainingLabel})`
+      );
+      await message.edit({
+        embeds: [embed],
+        components: ticketRows('processing', true, true, Boolean(entry && entry.onHold), Boolean(entry && entry.isExpress), false),
+      });
+
+      const partOpts = {
+        userId: getCustomerId(channel),
+        title: `📦  Part 1/2 Sent — ${partAmount.toLocaleString()} Robux (${partLabel})`,
+        text:
+          `Sent by **${user.username}**!\n` +
+          `The remaining **${remainingAmount.toLocaleString()} Robux** (from **${remainingLabel}**) will be delivered next.`,
+        footer: `Order #${entry.orderId || ''} • Split Delivery (1/2)`,
+      };
+
+      if (proofs.length) {
+        const partName = (idx, ext) => (proofs.length === 1 ? `part1-proof${ext}` : `part1-proof-${idx + 1}${ext}`);
+        partOpts.extraFiles = proofs.map((p, idx) => {
+          const ext = (path.extname(p.name || '') || '.png').toLowerCase();
+          return new AttachmentBuilder(p.url, { name: partName(idx, ext) });
+        });
+        partOpts.extraEmbeds = proofs.map((p, idx) => {
+          const ext = (path.extname(p.name || '') || '.png').toLowerCase();
+          const b = new EmbedBuilder().setColor(COLOR).setImage(`attachment://${partName(idx, ext)}`);
+          if (idx === 0) b.setTitle(M.sent.proofTitle);
+          return b;
+        });
+      }
+
+      try {
+        await channel.send(ticketMessage(null, partOpts));
+      } catch (err) {
+        console.error('Could not upload partial proof picture:', err);
+        await channel.send(
+          ticketMessage(null, {
+            userId: partOpts.userId,
+            title: partOpts.title,
+            text: partOpts.text,
+            footer: partOpts.footer,
+            extraEmbeds: proofs.map((p, idx) => {
+              const b = new EmbedBuilder().setColor(COLOR).setImage(p.url);
+              if (idx === 0) b.setTitle(M.sent.proofTitle);
+              return b;
+            }),
+          })
+        );
+      }
+
+      await refreshQueue(guild);
+      return { partial: true, part: source, partAmount, remainingAmount };
+    }
+  } else {
+    if (usesShopStock && amount > data.stock) {
+      return {
+        error: `Not enough stock to send this order. Stock is **${data.stock.toLocaleString()}**, order needs **${amount.toLocaleString()}**. Update it with \`/config set\`.`,
+      };
+    }
+
+    if (usesShopStock) {
+      data.stock -= amount;
+    } else if (robux && entry && entry.isSubSeller) {
+      subSellerStockUpdated = deductSubSellerStock(amount, entry.subSellerId);
+    }
   }
   if (entry) {
     if (entry.type === 'giftcard') {
@@ -221,7 +325,10 @@ async function markSentUnlocked(message, channel, guild, user, proof) {
   recordStaffAction(user.id, user.username, 'completed');
   saveData();
 
-  if (usesShopStock) {
+  if (isSplit) {
+    checkStockAlerts(data.stock).catch(() => {});
+    postStockBoard().catch(() => {});
+  } else if (usesShopStock) {
     checkStockAlerts(data.stock).catch(() => {});
   } else if (subSellerStockUpdated) {
     postStockBoard().catch(() => {});
@@ -236,12 +343,26 @@ async function markSentUnlocked(message, channel, guild, user, proof) {
 
   // Order sent message (text inside the embed, proof picture under it),
   // then a new message at the bottom with the Vouch button
-  const sentOptions = {
-    userId: getCustomerId(channel),
-    ...fromTemplate(M.sent, { staff: user.username, item: robux ? 'Robux' : 'order' }),
-  };
-
-  const proofs = Array.isArray(proof) ? proof : proof ? [proof] : [];
+  const finalPartAmount = isSplit
+    ? source === 'subseller'
+      ? entry.subSellerAmount
+      : entry.shopAmount
+    : amount;
+  const finalPartLabel = source === 'subseller' ? 'Sub-Seller Stock' : 'Shop Stock';
+  const sentOptions = isSplit
+    ? {
+        userId: getCustomerId(channel),
+        title: `📦  Part 2/2 Sent — ${finalPartAmount.toLocaleString()} Robux (${finalPartLabel})`,
+        text:
+          `Remaining **${finalPartAmount.toLocaleString()} Robux** sent by **${user.username}**!\n\n` +
+          `Both parts (**${entry.shopAmount.toLocaleString()} R$** Shop + **${entry.subSellerAmount.toLocaleString()} R$** Sub-Seller = **${amount.toLocaleString()} Robux**) have now been delivered. ` +
+          `Please double-check your Roblox account and leave a vouch below!`,
+        footer: `Order #${entry.orderId || ''} • Split Delivery Complete (2/2)`,
+      }
+    : {
+        userId: getCustomerId(channel),
+        ...fromTemplate(M.sent, { staff: user.username, item: robux ? 'Robux' : 'order' }),
+      };
 
   if (proofs.length) {
     const proofName = (idx, ext) => (proofs.length === 1 ? `proof${ext}` : `proof-${idx + 1}${ext}`);
@@ -285,7 +406,7 @@ async function markSentUnlocked(message, channel, guild, user, proof) {
 
   // Move everyone else up
   await refreshQueue(guild);
-  return {};
+  return isSplit ? { partial: false, finalOfSplit: true, part: source, partAmount: finalPartAmount } : {};
 }
 
 // The three actions staff can take on an order. Each one holds the ticket's lock (see withOrderLock).
@@ -295,8 +416,8 @@ function markPaymentReceived(message, channel, user) {
 function markProcessing(message, channel, user) {
   return withOrderLock(channel, message, (m) => markProcessingUnlocked(m, channel, user));
 }
-function markSent(message, channel, guild, user, proof) {
-  return withOrderLock(channel, message, (m) => markSentUnlocked(m, channel, guild, user, proof));
+function markSent(message, channel, guild, user, proof, opts = {}) {
+  return withOrderLock(channel, message, (m) => markSentUnlocked(m, channel, guild, user, proof, opts));
 }
 
 // Popup where staff attach the proof picture(s) when marking an order as sent
@@ -326,11 +447,26 @@ async function showSentModal(interaction) {
     });
   }
 
-  if (entry.type !== 'game' && entry.type !== 'giftcard' && !entry.isSubSeller && entry.amount > data.stock) {
-    return interaction.reply({
-      content: `Not enough stock to send this order. Stock is **${data.stock.toLocaleString()}**, order needs **${entry.amount.toLocaleString()}**. Update it with \`/config set\`.`,
-      flags: EPHEMERAL,
-    });
+  if (entry.type !== 'game' && entry.type !== 'giftcard') {
+    if (entry.isSplitOrder && entry.shopAmount > 0) {
+      if (entry.shopSent) {
+        return interaction.reply({
+          content: `The shop portion (**${entry.shopAmount.toLocaleString()} R$**) was already sent! Waiting for the sub-seller to deliver the remaining **${(entry.subSellerAmount || 0).toLocaleString()} R$** via **Sent** in the sub-seller channel.`,
+          flags: EPHEMERAL,
+        });
+      }
+      if (entry.shopAmount > data.stock) {
+        return interaction.reply({
+          content: `Not enough shop stock to send this portion. Stock is **${data.stock.toLocaleString()}**, shop portion needs **${entry.shopAmount.toLocaleString()}**. Update it with \`/config set\`.`,
+          flags: EPHEMERAL,
+        });
+      }
+    } else if (!entry.isSubSeller && entry.amount > data.stock) {
+      return interaction.reply({
+        content: `Not enough stock to send this order. Stock is **${data.stock.toLocaleString()}**, order needs **${entry.amount.toLocaleString()}**. Update it with \`/config set\`.`,
+        flags: EPHEMERAL,
+      });
+    }
   }
 
   // Check the payment BEFORE the popup opens, so staff don't attach proof pictures just to be rejected.
@@ -352,7 +488,7 @@ async function showSentModal(interaction) {
     console.warn('This discord.js version has no file upload popup. Run: npm install discord.js@latest');
     await interaction.deferReply({ flags: EPHEMERAL });
     const message = await interaction.channel.messages.fetch({ message: entry.messageId, force: true });
-    const result = await markSent(message, interaction.channel, interaction.guild, interaction.user, null);
+    const result = await markSent(message, interaction.channel, interaction.guild, interaction.user, null, { fulfillmentSource: 'shop' });
     return interaction.editReply(
       result.error || 'Order marked as sent. (No proof popup: discord.js needs updating.)'
     );
@@ -400,8 +536,12 @@ async function runOrderCommand(interaction) {
     result = await markPaymentReceived(message, interaction.channel, interaction.user);
     if (result.error) return interaction.editReply(result.error);
     if (result.autoForwarded && result.subSellerResult) {
+      const rec = result.subSellerResult.record;
+      const splitInfo = rec.isSplitOrder
+        ? ` (split: **${rec.shopAmount.toLocaleString()} R$** shop + **${rec.amount.toLocaleString()} R$** sub-seller)`
+        : '';
       return interaction.editReply(
-        `✅ Payment marked as received.\nAuto-forwarded sub-seller order **#${result.subSellerResult.record.orderId}** to ${result.subSellerResult.subMsg.url}.`
+        `✅ Payment marked as received.\nAuto-forwarded sub-seller order **#${rec.orderId}**${splitInfo} to ${result.subSellerResult.subMsg.url}.`
       );
     }
     if (result.autoForwardError) {

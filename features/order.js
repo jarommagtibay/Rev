@@ -51,7 +51,7 @@ const {
   vouchRow,
   postReceipt,
 } = require('../core/ticket');
-const { refreshQueue, removeFromQueue, totalAvailableRobux, notEnoughStockMessage, availableGiftCardStock } = require('../core/queue');
+const { refreshQueue, removeFromQueue, totalAvailableRobux, computeRobuxAllocation, notEnoughStockMessage, availableGiftCardStock } = require('../core/queue');
 const { updateTicketLogOrder, updateTicketLogGameOrder } = require('../core/audit');
 const { addUnvouchedBuyer } = require('../core/unvouched');
 const {
@@ -145,11 +145,21 @@ async function sentForm(interaction) {
     interaction.channel,
     interaction.guild,
     interaction.user,
-    proofs
+    proofs,
+    { fulfillmentSource: 'shop' }
   );
 
+  if (result.error) {
+    return interaction.editReply(result.error);
+  }
+  if (result.partial) {
+    return interaction.editReply(
+      `📦 Sent **${result.partAmount.toLocaleString()} Robux** (shop stock, 1/2) with ${proofs.length} proof picture${proofs.length === 1 ? '' : 's'} to the ticket.\n` +
+      `Waiting on sub-seller to deliver the remaining **${result.remainingAmount.toLocaleString()} Robux**.`
+    );
+  }
   return interaction.editReply(
-    result.error || `📦 Order marked as sent with ${proofs.length} proof picture${proofs.length === 1 ? '' : 's'}.`
+    `📦 Order marked as sent with ${proofs.length} proof picture${proofs.length === 1 ? '' : 's'}.`
   );
 }
 
@@ -426,10 +436,16 @@ async function editOrderForm(interaction) {
   // An edit prices the order again at the current rate and saves it on the entry
   const price = robuxPrice(amount);
 
-  // Stock left after every OTHER waiting order (sub-seller orders use external stock)
-  const available = totalAvailableRobux(interaction.channel.id);
-  if (!entry.isSubSeller && amount > available) {
-    return interaction.reply({ content: notEnoughStockMessage(available), flags: EPHEMERAL });
+  // Stock left after every OTHER waiting order (recompute split if neither side sent yet)
+  const alloc = computeRobuxAllocation(amount, interaction.channel.id);
+  if (!entry.isSubSeller && !alloc.enough) {
+    return interaction.reply({ content: notEnoughStockMessage(alloc.available), flags: EPHEMERAL });
+  }
+  if (!entry.subSellerRecordId && !entry.shopSent && !entry.subSellerSent && alloc.enough) {
+    entry.isSubSeller = alloc.isSubSeller;
+    entry.isSplitOrder = alloc.isSplitOrder;
+    entry.shopAmount = alloc.shopAmount;
+    entry.subSellerAmount = alloc.subSellerAmount;
   }
 
   await interaction.deferReply({ flags: EPHEMERAL });
@@ -536,7 +552,24 @@ async function completeOrder(interaction) {
   // (only Robux orders use stock, game orders skip it)
   if (stage !== 'sent') {
     if (isRobuxOrder(embed)) {
-      if (!(entry && entry.isSubSeller)) {
+      if (entry && entry.isSplitOrder && entry.shopAmount > 0 && entry.subSellerAmount > 0) {
+        if (!entry.shopSent) {
+          if (entry.shopAmount > data.stock) {
+            return interaction.reply({
+              content: `Not enough shop stock to complete this order. Stock is **${data.stock.toLocaleString()}**, shop portion needs **${entry.shopAmount.toLocaleString()}**. Update it with \`/config set\`.`,
+              flags: EPHEMERAL,
+            });
+          }
+          data.stock -= entry.shopAmount;
+          entry.shopSent = true;
+        }
+        if (!entry.subSellerSent && deductSubSellerStock(entry.subSellerAmount, entry.subSellerId)) {
+          entry.subSellerSent = true;
+          try {
+            require('./stock').postStockBoard().catch(() => {});
+          } catch {}
+        }
+      } else if (!(entry && entry.isSubSeller)) {
         if (amount > data.stock) {
           return interaction.reply({
             content: `Not enough stock to complete this order. Stock is **${data.stock.toLocaleString()}**, order needs **${amount.toLocaleString()}**. Update it with \`/config set\`.`,

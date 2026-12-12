@@ -67,8 +67,12 @@ async function paymentReceivedButton(interaction) {
     return interaction.followUp({ content: result.error, flags: EPHEMERAL });
   }
   if (result.autoForwarded && result.subSellerResult) {
+    const rec = result.subSellerResult.record;
+    const splitInfo = rec.isSplitOrder
+      ? ` (split: **${rec.shopAmount.toLocaleString()} R$** shop + **${rec.amount.toLocaleString()} R$** sub-seller)`
+      : '';
     return interaction.followUp({
-      content: `✅ Payment marked as received.\nAuto-forwarded sub-seller order **#${result.subSellerResult.record.orderId}** to ${result.subSellerResult.subMsg.url}.`,
+      content: `✅ Payment marked as received.\nAuto-forwarded sub-seller order **#${rec.orderId}**${splitInfo} to ${result.subSellerResult.subMsg.url}.`,
       flags: EPHEMERAL,
     });
   }

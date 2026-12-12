@@ -147,20 +147,37 @@ function removeFromQueue(channelId) {
   return data.queue.length !== before;
 }
 
+function entryShopReserve(e) {
+  if (!e || e.type === 'game' || e.type === 'giftcard' || e.onHold) return 0;
+  if (e.isSplitOrder) {
+    return e.shopSent ? 0 : Math.max(0, Number(e.shopAmount) || 0);
+  }
+  if (e.isSubSeller) return 0;
+  return e.shopSent ? 0 : Math.max(0, Number(e.amount) || 0);
+}
+
+function entrySubSellerReserve(e) {
+  if (!e || e.type === 'game' || e.type === 'giftcard' || e.onHold) return 0;
+  if (e.isSplitOrder) {
+    return e.subSellerSent ? 0 : Math.max(0, Number(e.subSellerAmount) || 0);
+  }
+  if (!e.isSubSeller) return 0;
+  return e.subSellerSent ? 0 : Math.max(0, Number(e.amount) || 0);
+}
+
 function queueReservedStock(excludeChannelId = null) {
   return data.queue
-    .filter((e) => e.type !== 'game' && e.type !== 'giftcard' && !e.onHold && !e.isSubSeller && e.channelId !== excludeChannelId)
-    .reduce((sum, e) => sum + (e.amount || 0), 0);
+    .filter((e) => !excludeChannelId || e.channelId !== excludeChannelId)
+    .reduce((sum, e) => sum + entryShopReserve(e), 0);
 }
 
 function reservedStock(excludeChannelId = null) {
   if (typeof data.reservedStockOverride === 'number' && !isNaN(data.reservedStockOverride)) {
     if (excludeChannelId) {
-      const excluded = data.queue.find(
-        (e) => e.channelId === excludeChannelId && e.type !== 'game' && e.type !== 'giftcard' && !e.onHold && !e.isSubSeller
-      );
-      if (excluded && excluded.amount > 0) {
-        return Math.max(0, data.reservedStockOverride - excluded.amount);
+      const excluded = data.queue.find((e) => e.channelId === excludeChannelId);
+      const exAmt = entryShopReserve(excluded);
+      if (exAmt > 0) {
+        return Math.max(0, data.reservedStockOverride - exAmt);
       }
     }
     return Math.max(0, data.reservedStockOverride);
@@ -175,8 +192,8 @@ function availableStock(excludeChannelId = null) {
 
 function reservedSubSellerStock(excludeChannelId = null) {
   return data.queue
-    .filter((e) => e.type !== 'game' && e.type !== 'giftcard' && !e.onHold && e.isSubSeller && e.channelId !== excludeChannelId)
-    .reduce((sum, e) => sum + (e.amount || 0), 0);
+    .filter((e) => !excludeChannelId || e.channelId !== excludeChannelId)
+    .reduce((sum, e) => sum + entrySubSellerReserve(e), 0);
 }
 
 function availableSubSellerStock(excludeChannelId = null) {
@@ -184,11 +201,60 @@ function availableSubSellerStock(excludeChannelId = null) {
 }
 
 function totalAvailableRobux(excludeChannelId = null) {
-  return Math.max(availableStock(excludeChannelId), availableSubSellerStock(excludeChannelId));
+  return availableStock(excludeChannelId) + availableSubSellerStock(excludeChannelId);
+}
+
+// Splits a Robux order across Shop Stock first, then Sub-Seller Stock for any shortfall.
+function computeRobuxAllocation(amount, excludeChannelId = null) {
+  const cleanAmt = Math.max(0, Math.floor(Number(amount) || 0));
+  const availShop = availableStock(excludeChannelId);
+  const availSub = availableSubSellerStock(excludeChannelId);
+  const totalAvail = availShop + availSub;
+
+  if (cleanAmt <= availShop) {
+    return {
+      enough: true,
+      available: totalAvail,
+      shopAmount: cleanAmt,
+      subSellerAmount: 0,
+      isSubSeller: false,
+      isSplitOrder: false,
+    };
+  }
+  if (availShop <= 0 && availSub >= cleanAmt) {
+    return {
+      enough: true,
+      available: totalAvail,
+      shopAmount: 0,
+      subSellerAmount: cleanAmt,
+      isSubSeller: true,
+      isSplitOrder: false,
+    };
+  }
+  if (cleanAmt <= totalAvail && availSub > 0) {
+    const subAmt = cleanAmt - availShop;
+    return {
+      enough: true,
+      available: totalAvail,
+      shopAmount: availShop,
+      subSellerAmount: subAmt,
+      isSubSeller: true,
+      isSplitOrder: availShop > 0 && subAmt > 0,
+    };
+  }
+
+  return {
+    enough: false,
+    available: totalAvail,
+    shopAmount: 0,
+    subSellerAmount: 0,
+    isSubSeller: false,
+    isSplitOrder: false,
+  };
 }
 
 function notEnoughStockMessage(available) {
-  const maxPool = Math.max(data.stock || 0, data.subSellerStock || 0);
+  const maxPool = (data.stock || 0) + (data.subSellerStock || 0);
   const note = maxPool > available ? ' right now (the rest is reserved for orders already in the queue)' : '';
   return `Not enough stock. We only have **${available.toLocaleString()}** Robux available${note}.`;
 }
@@ -223,6 +289,7 @@ module.exports = {
   reservedSubSellerStock,
   availableSubSellerStock,
   totalAvailableRobux,
+  computeRobuxAllocation,
   notEnoughStockMessage,
   reservedGiftCardStock,
   availableGiftCardStock,

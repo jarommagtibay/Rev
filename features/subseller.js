@@ -19,6 +19,7 @@ const client = require('../core/client');
 const {
   data,
   saveData,
+  robuxPrice,
   formatPeso,
   formatPrice,
   orderPriceText,
@@ -285,8 +286,12 @@ function buildSubSellerEmbed(record) {
   const lines = [
     `• **Order ID:** \`#${record.orderId}\``,
     record.ticketChannelId ? `• **Ticket:** <#${record.ticketChannelId}>` : null,
-    `• **Item / Robux:** **${record.itemText}**`,
-    `• **Order Price:** **${record.priceText || formatPeso(record.priceValue || 0)}**`,
+    record.isSplitOrder
+      ? `• **Item / Robux:** **${record.itemText}** *(Split Order: ${(record.shopAmount || 0).toLocaleString()} R$ Shop + ${(record.amount || 0).toLocaleString()} R$ Sub-Seller of ${(record.totalOrderAmount || record.amount || 0).toLocaleString()} R$)*`
+      : `• **Item / Robux:** **${record.itemText}**`,
+    record.isSplitOrder
+      ? `• **Sub-Seller Portion Price:** **${record.priceText || formatPeso(record.priceValue || 0)}**`
+      : `• **Order Price:** **${record.priceText || formatPeso(record.priceValue || 0)}**`,
     typeof record.payout === 'number' ? `• **Sub-Seller Payout:** **${payoutText}**` : null,
     record.subSellerId ? `• **Assigned Sub-Seller:** <@${record.subSellerId}>` : null,
     isClaimed ? `• **Claimed By:** <@${record.claimedById}>` : null,
@@ -409,14 +414,38 @@ async function forwardTicketToSubSeller(channel, forwardedByUser, opts = {}) {
 
   const resolved = await resolveTicketDetails(channel);
 
+  const isSplitForward = Boolean(
+    resolved.entry && resolved.entry.isSplitOrder && resolved.entry.subSellerAmount > 0 && robuxOpt === null
+  );
   const username = usernameOpt || resolved.username;
   const accountName = accountNameOpt || resolved.accountName || username;
-  const amount = robuxOpt || resolved.amount;
+  const amount = robuxOpt !== null
+    ? robuxOpt
+    : isSplitForward
+    ? resolved.entry.subSellerAmount
+    : resolved.amount;
   const itemText = robuxOpt
     ? `${robuxOpt.toLocaleString()} Robux`
+    : isSplitForward
+    ? `${amount.toLocaleString()} Robux`
     : resolved.itemText || (amount > 0 ? `${amount.toLocaleString()} Robux` : '');
-  const priceValue = priceOpt !== null ? priceOpt : resolved.priceValue;
-  const priceText = priceValue !== null && !isNaN(priceValue) ? formatPeso(priceValue) : resolved.priceText;
+
+  let priceValue;
+  let priceText;
+  if (priceOpt !== null) {
+    priceValue = priceOpt;
+    priceText = formatPeso(priceValue);
+  } else if (isSplitForward) {
+    const subtotal = Math.max(0, (resolved.entry.price || 0) - (resolved.entry.expressFee || 0));
+    priceValue =
+      resolved.entry.amount > 0 && subtotal > 0
+        ? Math.round(subtotal * (amount / resolved.entry.amount) * 100) / 100
+        : robuxPrice(amount);
+    priceText = formatPeso(priceValue);
+  } else {
+    priceValue = resolved.priceValue;
+    priceText = resolved.priceText;
+  }
 
   if (!username || !itemText || !priceText) {
     return {
@@ -444,6 +473,9 @@ async function forwardTicketToSubSeller(channel, forwardedByUser, opts = {}) {
     itemText,
     priceValue: priceValue || 0,
     priceText,
+    isSplitOrder: isSplitForward,
+    shopAmount: isSplitForward ? resolved.entry.shopAmount || 0 : 0,
+    totalOrderAmount: isSplitForward ? resolved.entry.amount || amount || 0 : amount || 0,
     payout: payoutOpt !== null ? payoutOpt : null,
     note: noteOpt,
     subSellerId: sellerUser ? sellerUser.id : null,
@@ -511,9 +543,12 @@ async function forwardTicketToSubSeller(channel, forwardedByUser, opts = {}) {
       resolved.entry.subSellerId = sellerUser.id;
       resolved.entry.subSellerName = sellerUser.username;
     }
-    resolved.entry.subSellerPayout = payoutOpt !== null ? payoutOpt : null;
+    resolved.entry.subSellerPayout =
+      payoutOpt !== null ? payoutOpt : isSplitForward ? priceValue : null;
     resolved.entry.subSellerRecordId = recordId;
-    stockNote = '\n• Shop stock reservation released (`data.stock` will not be deducted on Sent/Complete).';
+    stockNote = isSplitForward
+      ? `\n• Split order: **${(resolved.entry.shopAmount || 0).toLocaleString()} R$** shop + **${amount.toLocaleString()} R$** sub-seller.`
+      : '\n• Shop stock reservation released (`data.stock` will not be deducted on Sent/Complete).';
   }
   saveData();
 
@@ -730,7 +765,14 @@ async function handleCopyInfo(interaction) {
   return interaction.showModal(modal);
 }
 
-async function completeSubSellerCard(interaction, record, proofAttachment = null, deliveryNote = '', deliveredToTicket = false) {
+async function completeSubSellerCard(
+  interaction,
+  record,
+  proofAttachment = null,
+  deliveryNote = '',
+  deliveredToTicket = false,
+  partialRemainingShop = 0
+) {
   record.status = 'delivered';
   record.deliveredById = interaction.user.id;
   record.deliveredByName = interaction.user.username;
@@ -782,7 +824,9 @@ async function completeSubSellerCard(interaction, record, proofAttachment = null
             (record.ticketChannelId ? `• **Ticket:** <#${record.ticketChannelId}>\n` : '') +
             (deliveryNote ? `• **Note:** ${deliveryNote}\n` : '') +
             (deliveredToTicket
-              ? `\nProof and vouch prompt were automatically sent to <#${record.ticketChannelId}>.`
+              ? partialRemainingShop > 0
+                ? `\nSub-seller proof (${record.itemText}) sent to <#${record.ticketChannelId}> (waiting on **${partialRemainingShop.toLocaleString()} R$** from shop stock).`
+                : `\nProof and vouch prompt were automatically sent to <#${record.ticketChannelId}>.`
               : '\nMarked delivered in sub-seller channel.')
           )
           .setTimestamp();
@@ -847,6 +891,8 @@ async function handleSentButton(interaction) {
       flags: EPHEMERAL,
     });
   }
+
+  if (record.ticketChannelId) {
     const check = await fetchTargetTicketMessage(record);
     if (check.error) {
       return interaction.reply({ content: `⚠️ ${check.error}`, flags: EPHEMERAL });
@@ -866,6 +912,7 @@ async function handleSentButton(interaction) {
 
   if (!FileUploadBuilder || !LabelBuilder) {
     await interaction.deferReply({ flags: EPHEMERAL });
+    let partialRemainingShop = 0;
     if (record.ticketChannelId) {
       const target = await fetchTargetTicketMessage(record);
       if (target.error) return interaction.editReply(`⚠️ ${target.error}`);
@@ -875,13 +922,18 @@ async function handleSentButton(interaction) {
         if (!record.useShopStock) target.entry.isSubSeller = true;
         saveData();
       }
-      const res = await markSent(target.mainMsg, target.ticketChannel, target.ticketChannel.guild, interaction.user, null);
+      const res = await markSent(target.mainMsg, target.ticketChannel, target.ticketChannel.guild, interaction.user, null, {
+        fulfillmentSource: 'subseller',
+      });
       if (res && res.error) return interaction.editReply(res.error);
+      if (res && res.partial) partialRemainingShop = res.remainingAmount || 0;
     }
-    await completeSubSellerCard(interaction, record, null, '', Boolean(record.ticketChannelId));
+    await completeSubSellerCard(interaction, record, null, '', Boolean(record.ticketChannelId), partialRemainingShop);
     return interaction.editReply(
       record.ticketChannelId
-        ? `Sent order **#${record.orderId}** directly to <#${record.ticketChannelId}>.`
+        ? partialRemainingShop > 0
+          ? `Sent **${record.itemText}** proof directly to <#${record.ticketChannelId}>! (Waiting on **${partialRemainingShop.toLocaleString()} R$** from shop stock)`
+          : `Sent order **#${record.orderId}** directly to <#${record.ticketChannelId}>.`
         : `Marked order **#${record.orderId}** as sent.`
     );
   }
@@ -987,6 +1039,7 @@ async function handleSentModal(interaction) {
   await interaction.deferReply({ flags: EPHEMERAL });
 
   let deliveredToTicket = false;
+  let partialRemainingShop = 0;
   if (record.ticketChannelId) {
     const target = await fetchTargetTicketMessage(record);
     if (target.error) {
@@ -999,17 +1052,29 @@ async function handleSentModal(interaction) {
       saveData();
     }
     const proofs = validFiles.map((a) => ({ url: a.url, name: a.name }));
-    const res = await markSent(target.mainMsg, target.ticketChannel, target.ticketChannel.guild, interaction.user, proofs);
+    const res = await markSent(target.mainMsg, target.ticketChannel, target.ticketChannel.guild, interaction.user, proofs, {
+      fulfillmentSource: 'subseller',
+    });
     if (res && res.error) {
       return interaction.editReply(res.error);
     }
+    if (res && res.partial) partialRemainingShop = res.remainingAmount || 0;
     deliveredToTicket = true;
   }
 
-  await completeSubSellerCard(interaction, record, validFiles[0] || null, deliveryNote, deliveredToTicket);
+  await completeSubSellerCard(
+    interaction,
+    record,
+    validFiles[0] || null,
+    deliveryNote,
+    deliveredToTicket,
+    partialRemainingShop
+  );
   return interaction.editReply(
     deliveredToTicket
-      ? `Sent order **#${record.orderId}** with ${validFiles.length} proof picture${validFiles.length === 1 ? '' : 's'} directly to <#${record.ticketChannelId}>!`
+      ? partialRemainingShop > 0
+        ? `Sent **${record.itemText}** with ${validFiles.length} proof picture${validFiles.length === 1 ? '' : 's'} directly to <#${record.ticketChannelId}>! (Waiting on **${partialRemainingShop.toLocaleString()} R$** from shop stock)`
+        : `Sent order **#${record.orderId}** with ${validFiles.length} proof picture${validFiles.length === 1 ? '' : 's'} directly to <#${record.ticketChannelId}>!`
       : `Marked order **#${record.orderId}** as sent.`
   );
 }
