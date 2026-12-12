@@ -63,6 +63,8 @@ async function handle(interaction) {
   let expressCount = 0;
   let totalPromoDiscounts = 0;
   let promoCount = 0;
+  let subSellerOrders = 0;
+  let totalSubSellerPayout = 0;
   const packageCounts = {};
   const giftcardCounts = {};
   const payeeTotals = {};
@@ -85,6 +87,11 @@ async function handle(interaction) {
     if (discount > 0) {
       totalPromoDiscounts += discount;
       promoCount++;
+    }
+    if (o.isSubSeller) {
+      subSellerOrders++;
+      totalSubSellerPayout +=
+        typeof o.subSellerPayout === 'number' ? o.subSellerPayout : price;
     }
 
     const payeeLabel = o.payeeName || o.payeeKey || 'Unassigned';
@@ -176,7 +183,10 @@ async function handle(interaction) {
         value:
           `• **Express Fees:** ${formatPeso(totalExpressFees)} (\`${expressCount}\`)\n` +
           `• **Tips Collected:** ${formatPeso(totalTips)} (\`${tipCount}\`)\n` +
-          `• **Promo Discounts:** -${formatPeso(totalPromoDiscounts)} (\`${promoCount}\`)`,
+          `• **Promo Discounts:** -${formatPeso(totalPromoDiscounts)} (\`${promoCount}\`)` +
+          (subSellerOrders > 0
+            ? `\n• **Sub-Seller Orders:** \`${subSellerOrders}\` (Payout: ${formatPeso(totalSubSellerPayout)})`
+            : ''),
         inline: true,
       },
       {

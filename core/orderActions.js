@@ -153,21 +153,22 @@ async function markSentUnlocked(message, channel, guild, user, proof) {
     return { error: PAYMENT_REQUIRED_MESSAGE };
   }
 
-  // Only Robux orders use the Robux stock. Game orders (ML / HOK / CODM) skip it.
+  // Only Robux orders using shop stock deduct from data.stock (sub-seller & game/giftcard orders skip it)
   const robux = isRobuxOrder(embed);
   let amount = getAmount(embed);
   const entry = data.queue.find((e) => e.channelId === channel.id);
+  const usesShopStock = robux && !(entry && entry.isSubSeller);
   if (robux && entry && entry.amount > 0 && entry.amount !== amount) {
     amount = entry.amount;
     syncOrderAmount(embed, amount, entry.price);
   }
-  if (robux && amount > data.stock) {
+  if (usesShopStock && amount > data.stock) {
     return {
       error: `Not enough stock to send this order. Stock is **${data.stock.toLocaleString()}**, order needs **${amount.toLocaleString()}**. Update it with \`/${M.commandNames.setup}\`.`,
     };
   }
 
-  if (robux) data.stock -= amount;
+  if (usesShopStock) data.stock -= amount;
   if (entry) {
     if (entry.type === 'giftcard') {
       deductGiftCardStock(entry);
@@ -192,7 +193,7 @@ async function markSentUnlocked(message, channel, guild, user, proof) {
   recordStaffAction(user.id, user.username, 'completed');
   saveData();
 
-  if (robux) {
+  if (usesShopStock) {
     checkStockAlerts(data.stock).catch(() => {});
   }
 
@@ -295,7 +296,7 @@ async function showSentModal(interaction) {
     });
   }
 
-  if (entry.type !== 'game' && entry.type !== 'giftcard' && entry.amount > data.stock) {
+  if (entry.type !== 'game' && entry.type !== 'giftcard' && !entry.isSubSeller && entry.amount > data.stock) {
     return interaction.reply({
       content: `Not enough stock to send this order. Stock is **${data.stock.toLocaleString()}**, order needs **${entry.amount.toLocaleString()}**. Update it with \`/${M.commandNames.setup}\`.`,
       flags: EPHEMERAL,

@@ -365,7 +365,8 @@ function buildStaffHelpEmbed() {
       {
         name: '🔍  AI, Lookup & Receipt Tools',
         value:
-          '• `/config <view|set> [rate] [express] [lowstock]` — Update rates & fees without restarting\n' +
+          '• `/config <view|set> [rate] [express] [lowstock] [reserved]` — Update rates, fees & reserved stock live\n' +
+          '• `/subseller [seller] [payout] [note]` — Forward buyer username, account name, Robux & price to sub-seller channel\n' +
           '• `/find [order] [user] [robloxname]` — Look up orders, receipts, and customer details\n' +
           '• `/searchlogs <query>` — Search closed ticket transcripts using natural language\n' +
           '• `/handoff [public]` — Generate a 4-line staff handoff summary of the current ticket\n' +

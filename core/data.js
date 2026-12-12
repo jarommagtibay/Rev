@@ -46,6 +46,7 @@ function loadData() {
       giftCardChannelId: d.giftCardChannelId || null,
       giftCardMessageId: d.giftCardMessageId || null,
       savedAccounts: d.savedAccounts && typeof d.savedAccounts === 'object' ? d.savedAccounts : {},
+      subSellerOrders: d.subSellerOrders && typeof d.subSellerOrders === 'object' ? d.subSellerOrders : {},
     };
   } catch (err) {
     // If data.json exists but is broken, keep a copy so it is not overwritten and lost
@@ -90,6 +91,7 @@ function loadData() {
       giftCardChannelId: null,
       giftCardMessageId: null,
       savedAccounts: {},
+      subSellerOrders: {},
     };
   }
 }
@@ -228,6 +230,10 @@ function recordCompletedOrderFromEntry(entry, staffUser, overrides = {}) {
     promoCode: e.promoCode || null,
     promoDiscount: Number(e.promoDiscount) || 0,
     tipAmount: Number(e.tipLoggedAmount) || 0,
+    isSubSeller: Boolean(e.isSubSeller),
+    subSellerId: e.subSellerId || null,
+    subSellerName: e.subSellerName || null,
+    subSellerPayout: typeof e.subSellerPayout === 'number' ? e.subSellerPayout : null,
     staff: staffUser ? staffUser.username : '',
     staffId: staffUser ? staffUser.id : null,
     sentAt: e.sentAt || Date.now(),

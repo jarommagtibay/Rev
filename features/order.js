@@ -425,9 +425,9 @@ async function editOrderForm(interaction) {
   // An edit prices the order again at the current rate and saves it on the entry
   const price = robuxPrice(amount);
 
-  // Stock left after every OTHER waiting order (this order's own old amount does not count)
+  // Stock left after every OTHER waiting order (sub-seller orders use external stock)
   const available = availableStock(interaction.channel.id);
-  if (amount > available) {
+  if (!entry.isSubSeller && amount > available) {
     return interaction.reply({ content: notEnoughStockMessage(available), flags: EPHEMERAL });
   }
 
@@ -535,13 +535,15 @@ async function completeOrder(interaction) {
   // (only Robux orders use stock, game orders skip it)
   if (stage !== 'sent') {
     if (isRobuxOrder(embed)) {
-      if (amount > data.stock) {
-        return interaction.reply({
-          content: `Not enough stock to complete this order. Stock is **${data.stock.toLocaleString()}**, order needs **${amount.toLocaleString()}**. Update it with \`/${M.commandNames.setup}\`.`,
-          flags: EPHEMERAL,
-        });
+      if (!(entry && entry.isSubSeller)) {
+        if (amount > data.stock) {
+          return interaction.reply({
+            content: `Not enough stock to complete this order. Stock is **${data.stock.toLocaleString()}**, order needs **${amount.toLocaleString()}**. Update it with \`/${M.commandNames.setup}\`.`,
+            flags: EPHEMERAL,
+          });
+        }
+        data.stock -= amount;
       }
-      data.stock -= amount;
     } else if (entry && entry.type === 'giftcard') {
       deductGiftCardStock(entry);
       try {

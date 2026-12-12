@@ -149,7 +149,7 @@ function removeFromQueue(channelId) {
 
 function queueReservedStock(excludeChannelId = null) {
   return data.queue
-    .filter((e) => e.type !== 'game' && e.type !== 'giftcard' && !e.onHold && e.channelId !== excludeChannelId)
+    .filter((e) => e.type !== 'game' && e.type !== 'giftcard' && !e.onHold && !e.isSubSeller && e.channelId !== excludeChannelId)
     .reduce((sum, e) => sum + (e.amount || 0), 0);
 }
 
@@ -157,7 +157,7 @@ function reservedStock(excludeChannelId = null) {
   if (typeof data.reservedStockOverride === 'number' && !isNaN(data.reservedStockOverride)) {
     if (excludeChannelId) {
       const excluded = data.queue.find(
-        (e) => e.channelId === excludeChannelId && e.type !== 'game' && e.type !== 'giftcard' && !e.onHold
+        (e) => e.channelId === excludeChannelId && e.type !== 'game' && e.type !== 'giftcard' && !e.onHold && !e.isSubSeller
       );
       if (excluded && excluded.amount > 0) {
         return Math.max(0, data.reservedStockOverride - excluded.amount);
