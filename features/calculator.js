@@ -91,7 +91,6 @@ async function runCalc(interaction) {
         new ButtonBuilder()
           .setCustomId(`calc_order:${amount}`)
           .setLabel('Open Ticket for This')
-          .setEmoji('🛒')
           .setStyle(ButtonStyle.Success)
       )
     );

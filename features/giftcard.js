@@ -40,9 +40,9 @@ const {
   createTicketChannel,
   sendPaymentMessage,
 } = require('../core/ticket');
-const { refreshQueue } = require('../core/queue');
+const { refreshQueue, availableGiftCardStock, reservedGiftCardStock } = require('../core/queue');
 const { logTicketCreated } = require('../core/audit');
-const { applyPromoDiscount } = require('./promo');
+const { applyPromoDiscount, commitPromoUse } = require('./promo');
 const { areAllStaffOffDuty, getOffDutyNote } = require('./duty');
 const { hasUnvouchedBuyer, getUnvouchedBuyer, buildUnvouchedBlockEmbed } = require('../core/unvouched');
 
@@ -147,6 +147,17 @@ const commands = [
 function formatStockTag(item) {
   if (item.stock == null) return 'Unlimited';
   return Number(item.stock) > 0 ? `${item.stock} left` : 'Out of stock';
+}
+
+function formatAvailableStockNote(item) {
+  if (item.stock == null) return '';
+  const avail = availableGiftCardStock(item);
+  const reserved = reservedGiftCardStock(item);
+  return reserved > 0 ? ` *(${avail} left • ${reserved} reserved)*` : ` *(${avail} left)*`;
+}
+
+function getAvailableGiftCards() {
+  return getGiftCards(true).filter((item) => availableGiftCardStock(item) > 0);
 }
 
 function blockReason(interaction) {
@@ -356,12 +367,10 @@ async function handleGiftCardSetupModal(interaction) {
     new ButtonBuilder()
       .setCustomId('gc_btn_post_pick')
       .setLabel(data.giftCardChannelId ? 'Post / Change Channel' : 'Post to Channel')
-      .setEmoji('📢')
       .setStyle(ButtonStyle.Primary),
     new ButtonBuilder()
       .setCustomId('gc_btn_add')
       .setLabel('Add Another')
-      .setEmoji('➕')
       .setStyle(ButtonStyle.Success)
   );
 
@@ -378,13 +387,13 @@ async function handleGiftCardSetupModal(interaction) {
 
 // Builds the public Gift Card panel payload (embeds + item pictures + Buy button)
 function buildPublicGiftCardPayload() {
-  const items = getGiftCards(true);
+  const items = getAvailableGiftCards();
   const allItems = getGiftCards(false);
 
   let desc;
   if (items.length > 0) {
     const lines = items.slice(0, 25).map((item) => {
-      const stockNote = item.stock != null ? ` *(${item.stock} left)*` : '';
+      const stockNote = formatAvailableStockNote(item);
       const descNote = item.description ? ` — *${item.description}*` : '';
       return `• **${item.name}** — **${formatPeso(item.price)}**${stockNote}${descNote}`;
     });
@@ -424,7 +433,7 @@ function buildPublicGiftCardPayload() {
           .setTitle(item.name)
           .setDescription(
             `Price: **${formatPeso(item.price)}**` +
-            (item.stock != null ? ` • ${item.stock} left` : '') +
+            (item.stock != null ? ` • ${availableGiftCardStock(item)} left` : '') +
             (item.description ? `\n*${item.description}*` : '')
           )
           .setThumbnail(`attachment://${attName}`)
@@ -436,11 +445,10 @@ function buildPublicGiftCardPayload() {
     new ButtonBuilder()
       .setCustomId('buy_giftcard')
       .setLabel('Buy Roblox Gift Card')
-      .setEmoji('🎁')
       .setStyle(ButtonStyle.Danger),
     new ButtonBuilder()
       .setCustomId('check_my_order')
-      .setLabel('📋 Check My Order')
+      .setLabel('Check My Order')
       .setStyle(ButtonStyle.Secondary)
   );
 
@@ -503,19 +511,19 @@ async function showGiftCardMenu(interaction) {
   const blocked = blockReason(interaction);
   if (blocked) return interaction.reply({ content: blocked, flags: EPHEMERAL });
 
-  const available = getGiftCards(true);
+  const available = getAvailableGiftCards();
   if (available.length === 0) {
     const anyConfigured = getGiftCards(false).length > 0;
     return interaction.reply({
       content: anyConfigured
-        ? 'Sorry, all Roblox Gift Card items are currently **out of stock**. Please check back later!'
+        ? 'Sorry, all Roblox Gift Card items are currently **out of stock** (or reserved by open tickets). Please check back later!'
         : 'No Roblox Gift Card items are set up yet. Staff can add items using `/giftcard add`!',
       flags: EPHEMERAL,
     });
   }
 
   const lines = available.slice(0, 25).map((item) => {
-    const stockNote = item.stock != null ? ` *(${item.stock} left)*` : '';
+    const stockNote = formatAvailableStockNote(item);
     const descNote = item.description ? ` — *${item.description}*` : '';
     return `• **${item.name}** — **${formatPeso(item.price)}**${stockNote}${descNote}`;
   });
@@ -557,7 +565,7 @@ async function showGiftCardMenu(interaction) {
     .addOptions(
       available.slice(0, 25).map((item) => {
         const descParts = [formatPeso(item.price)];
-        if (item.stock != null) descParts.push(`${item.stock} left`);
+        if (item.stock != null) descParts.push(`${availableGiftCardStock(item)} left`);
         if (item.description) descParts.push(item.description);
         return {
           label: item.name.slice(0, 100),
@@ -587,9 +595,9 @@ async function showGiftCardForm(interaction) {
 
   const itemId = interaction.values[0];
   const item = findGiftCard(itemId);
-  if (!item || item.active === false || (item.stock != null && Number(item.stock) <= 0)) {
+  if (!item || availableGiftCardStock(item) <= 0) {
     return interaction.reply({
-      content: 'That Roblox Gift Card item is no longer available or out of stock. Please pick another item.',
+      content: 'That Roblox Gift Card item is no longer available or all remaining stock is reserved in open tickets. Please pick another item.',
       flags: EPHEMERAL,
     });
   }
@@ -656,9 +664,9 @@ async function createGiftCardTicket(interaction) {
 
   const itemId = interaction.customId.split(':')[1];
   const item = findGiftCard(itemId);
-  if (!item || item.active === false || (item.stock != null && Number(item.stock) <= 0)) {
+  if (!item || availableGiftCardStock(item) <= 0) {
     return interaction.reply({
-      content: 'That Roblox Gift Card item is no longer available or out of stock.',
+      content: 'That Roblox Gift Card item is no longer available or all remaining stock is reserved in open tickets.',
       flags: EPHEMERAL,
     });
   }
@@ -674,19 +682,18 @@ async function createGiftCardTicket(interaction) {
 
   let price = Number(item.price);
   let promoNote = '';
+  let appliedPromo = null;
+  let promoDiscount = 0;
   if (promoCode) {
     const res = applyPromoDiscount(promoCode, price, interaction.user.id);
     if (res.error) {
       return interaction.reply({ content: `⚠️ Promo Code Error: ${res.error}`, flags: EPHEMERAL });
     }
     price = res.price;
-    if (res.promo) {
-      if (res.promo.allowedUsers && res.promo.allowedUsers[interaction.user.id] > 0) {
-        res.promo.allowedUsers[interaction.user.id] -= 1;
-      }
-      res.promo.usedCount = (res.promo.usedCount || 0) + 1;
-      saveData();
-      promoNote = ` (Discounted from ${formatPeso(item.price)} via \`${res.promo.code}\`)`;
+    promoDiscount = res.discount || 0;
+    appliedPromo = res.promo;
+    if (appliedPromo) {
+      promoNote = ` (Discounted from ${formatPeso(item.price)} via \`${appliedPromo.code}\`)`;
     }
   }
 
@@ -705,56 +712,77 @@ async function createGiftCardTicket(interaction) {
 
   const channel = await createTicketChannel(interaction, position, safeName, 'giftcard');
 
-  const embed = new EmbedBuilder()
-    .setAuthor({ name: 'REVÉUX  •  GIFT CARD TICKET' })
-    .setTitle('🎁  New Roblox Gift Card Order')
-    .setColor(COLOR)
-    .setDescription(orderHeadline(`${item.name}  •  Roblox Gift Card`, formatPeso(price) + promoNote + expressNote, '🎁'))
-    .setThumbnail(interaction.user.displayAvatarURL())
-    .addFields(
-      { name: 'Order ID', value: `\`#${orderId}\``, inline: true },
-      { name: 'Game', value: 'Roblox Gift Card', inline: true },
-      { name: 'Package', value: item.name, inline: true },
-      { name: 'Price', value: formatPeso(price) + promoNote + expressNote, inline: true },
-      { name: 'Queue Position', value: isExpress ? `#1 ⚡ EXPRESS` : `#${position}`, inline: true },
-      { name: 'Recipient', value: `\`\`\`\n${recipient}\n\`\`\``, inline: true }
-    );
+  let message;
+  try {
+    const embed = new EmbedBuilder()
+      .setAuthor({ name: 'REVÉUX  •  GIFT CARD TICKET' })
+      .setTitle('🎁  New Roblox Gift Card Order')
+      .setColor(COLOR)
+      .setDescription(orderHeadline(`${item.name}  •  Roblox Gift Card`, formatPeso(price) + promoNote + expressNote, '🎁'))
+      .setThumbnail(interaction.user.displayAvatarURL())
+      .addFields(
+        { name: 'Order ID', value: `\`#${orderId}\``, inline: true },
+        { name: 'Game', value: 'Roblox Gift Card', inline: true },
+        { name: 'Package', value: item.name, inline: true },
+        { name: 'Price', value: formatPeso(price) + promoNote + expressNote, inline: true },
+        { name: 'Queue Position', value: isExpress ? `#1 ⚡ EXPRESS` : `#${position}`, inline: true },
+        { name: 'Recipient', value: `\`\`\`\n${recipient}\n\`\`\``, inline: true }
+      );
 
-  if (deliveryNote) {
-    embed.addFields({ name: 'Delivery Note', value: `\`\`\`\n${deliveryNote}\n\`\`\``, inline: false });
+    if (deliveryNote) {
+      embed.addFields({ name: 'Delivery Note', value: `\`\`\`\n${deliveryNote}\n\`\`\``, inline: false });
+    }
+    embed.addFields({ name: 'Opened by', value: `${interaction.user}` });
+    embed.setFooter({ text: `Order #${orderId} • Roblox Gift Card` }).setTimestamp();
+
+    if (isExpress) {
+      embed.addFields({
+        name: '⚡  Priority Level',
+        value: `**VIP EXPRESS QUEUE (+${CURRENCY}${expressFee})** — Prioritized at the front of the line!`,
+        inline: false,
+      });
+    }
+
+    const staffAlert = isExpress
+      ? `<@&${STAFF_ROLE_ID}> ⚡ **VIP EXPRESS ORDER** (prioritize immediately!)`
+      : `<@&${STAFF_ROLE_ID}>`;
+
+    const ticketMsgOpts = {
+      content: `${interaction.user} ${staffAlert}`,
+      embeds: [embed],
+      components: ticketRows('open', false, true, false, Boolean(isExpress), true),
+      allowedMentions: { parse: ['users', 'roles'] },
+    };
+
+    const itemImgPath = getGiftCardImagePath(item.imageFile);
+    if (itemImgPath) {
+      const attName = path.basename(itemImgPath);
+      embed.setImage(`attachment://${attName}`);
+      ticketMsgOpts.files = [new AttachmentBuilder(itemImgPath, { name: attName })];
+    }
+
+    message = await channel.send(ticketMsgOpts);
+
+    await sendPaymentMessage(channel, formatPeso(price), `${item.name} (Roblox Gift Card)`);
+  } catch (err) {
+    await channel.delete().catch(() => {});
+    console.error('Could not initialize gift card ticket:', err);
+    return interaction.editReply('⚠️ Could not create your ticket right now. Please try again.');
   }
-  embed.addFields({ name: 'Opened by', value: `${interaction.user}` });
-  embed.setFooter({ text: `Order #${orderId} • Roblox Gift Card` }).setTimestamp();
 
-  if (isExpress) {
-    embed.addFields({
-      name: '⚡  Priority Level',
-      value: `**VIP EXPRESS QUEUE (+${CURRENCY}${expressFee})** — Prioritized at the front of the line!`,
-      inline: false,
-    });
+  // Re-check gift card availability & promo validity right before committing to the queue
+  if (availableGiftCardStock(item) <= 0) {
+    await channel.delete().catch(() => {});
+    return interaction.editReply('⚠️ Sorry! The last available stock for that gift card was just reserved by another ticket.');
   }
-
-  const staffAlert = isExpress
-    ? `<@&${STAFF_ROLE_ID}> ⚡ **VIP EXPRESS ORDER** (prioritize immediately!)`
-    : `<@&${STAFF_ROLE_ID}>`;
-
-  const ticketMsgOpts = {
-    content: `${interaction.user} ${staffAlert}`,
-    embeds: [embed],
-    components: ticketRows('open', false, true, false, Boolean(isExpress), true),
-    allowedMentions: { parse: ['users', 'roles'] },
-  };
-
-  const itemImgPath = getGiftCardImagePath(item.imageFile);
-  if (itemImgPath) {
-    const attName = path.basename(itemImgPath);
-    embed.setImage(`attachment://${attName}`);
-    ticketMsgOpts.files = [new AttachmentBuilder(itemImgPath, { name: attName })];
+  if (appliedPromo) {
+    const promoRecheck = applyPromoDiscount(promoCode, Number(item.price), interaction.user.id);
+    if (promoRecheck.error) {
+      await channel.delete().catch(() => {});
+      return interaction.editReply(`⚠️ Promo Code Error: ${promoRecheck.error}`);
+    }
+    commitPromoUse(appliedPromo, interaction.user.id);
   }
-
-  const message = await channel.send(ticketMsgOpts);
-
-  await sendPaymentMessage(channel, formatPeso(price), `${item.name} (Roblox Gift Card)`);
 
   const entry = {
     orderId,
@@ -775,6 +803,9 @@ async function createGiftCardTicket(interaction) {
     notifiedNext: false,
     shownPosition: isExpress ? `#1 ⚡ EXPRESS` : `#${position}`,
     isExpress,
+    expressFee: isExpress ? expressFee : 0,
+    promoCode: appliedPromo ? appliedPromo.code : null,
+    promoDiscount,
   };
 
   if (isExpress) {
@@ -785,6 +816,9 @@ async function createGiftCardTicket(interaction) {
     data.queue.push(entry);
   }
   saveData();
+  if (item.stock != null) {
+    refreshGiftCardPanel().catch(() => {});
+  }
 
   if (areAllStaffOffDuty()) {
     const note = getOffDutyNote();
@@ -835,7 +869,6 @@ function buildListPayload() {
     new ButtonBuilder()
       .setCustomId('gc_btn_add')
       .setLabel('Add Gift Card Item')
-      .setEmoji('➕')
       .setStyle(ButtonStyle.Success)
   );
 
@@ -858,17 +891,14 @@ function buildListPayload() {
     new ButtonBuilder()
       .setCustomId('gc_btn_edit')
       .setLabel('Edit Item')
-      .setEmoji('✏️')
       .setStyle(ButtonStyle.Primary),
     new ButtonBuilder()
       .setCustomId('gc_btn_remove')
       .setLabel('Remove Item')
-      .setEmoji('🗑️')
       .setStyle(ButtonStyle.Danger),
     new ButtonBuilder()
       .setCustomId('gc_btn_post_pick')
       .setLabel(data.giftCardChannelId ? 'Post / Change Channel' : 'Post to Channel')
-      .setEmoji('📢')
       .setStyle(ButtonStyle.Secondary)
   );
 
@@ -1145,7 +1175,6 @@ async function handlePutGiftCodeModal(interaction) {
     new ButtonBuilder()
       .setCustomId('gc_copy_code')
       .setLabel('Copy Gift Code')
-      .setEmoji('📋')
       .setStyle(ButtonStyle.Success)
   );
 

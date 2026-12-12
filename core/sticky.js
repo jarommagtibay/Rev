@@ -18,7 +18,7 @@ function buildNoteMessage(noteData) {
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId('dismiss_sticky:note')
-      .setLabel('✕ Dismiss Note')
+      .setLabel('Dismiss Note')
       .setStyle(ButtonStyle.Secondary)
   );
 
@@ -36,7 +36,7 @@ function buildRemindMessage(remindData) {
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId('dismiss_sticky:remind')
-      .setLabel('✕ Dismiss Reminder')
+      .setLabel('Dismiss Reminder')
       .setStyle(ButtonStyle.Secondary)
   );
 

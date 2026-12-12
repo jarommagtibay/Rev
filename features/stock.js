@@ -89,7 +89,6 @@ async function runSetup(interaction) {
       new ButtonBuilder()
         .setCustomId('gc_btn_add')
         .setLabel('Add Gift Card Item (Window)')
-        .setEmoji('🎁')
         .setStyle(ButtonStyle.Danger)
     );
     return interaction.reply({

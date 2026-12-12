@@ -2,13 +2,14 @@
 const { EmbedBuilder, SlashCommandBuilder } = require('discord.js');
 const { COLOR, CURRENCY } = require('../config');
 const { data, saveData, getExpressFee, getLowStockThreshold } = require('../core/data');
+const { availableStock, queueReservedStock, reservedStock } = require('../core/queue');
 const { EPHEMERAL, isStaff } = require('../core/helpers');
 const { postStockBoard } = require('./stock');
 
 const commands = [
   new SlashCommandBuilder()
     .setName('config')
-    .setDescription('Staff only: view or change shop rate, express fee, and low-stock threshold')
+    .setDescription('Staff only: view or change shop rate, express fee, low-stock threshold, and reserved stock')
     .addSubcommand((sub) =>
       sub.setName('view').setDescription('View current live shop configuration')
     )
@@ -40,10 +41,25 @@ const commands = [
             .setMinValue(0)
             .setMaxValue(1000000)
         )
+        .addIntegerOption((o) =>
+          o
+            .setName('reserved')
+            .setDescription('Reserved Robux stock (-1 = auto from queue, 0+ = manual reserved amount)')
+            .setRequired(false)
+            .setMinValue(-1)
+            .setMaxValue(10000000)
+        )
     ),
 ];
 
 async function runConfigView(interaction) {
+  const effectiveReserved = reservedStock();
+  const autoReserved = queueReservedStock();
+  const hasOverride = typeof data.reservedStockOverride === 'number' && !isNaN(data.reservedStockOverride);
+  const reservedValueText = hasOverride
+    ? `**${effectiveReserved.toLocaleString()} R$**\n*(Manual override • Queue: ${autoReserved.toLocaleString()} R$)*`
+    : `**${effectiveReserved.toLocaleString()} R$**\n*(Auto from active queue)*`;
+
   const embed = new EmbedBuilder()
     .setColor(COLOR)
     .setTitle('⚙️  Shop Live Configuration')
@@ -71,7 +87,12 @@ async function runConfigView(interaction) {
       },
       {
         name: '📦  Current Robux Stock',
-        value: `**${(data.stock || 0).toLocaleString()} R$**`,
+        value: `**${(data.stock || 0).toLocaleString()} R$** *(${availableStock().toLocaleString()} R$ free)*`,
+        inline: true,
+      },
+      {
+        name: '🔒  Reserved Stock',
+        value: reservedValueText,
         inline: true,
       }
     )
@@ -85,10 +106,11 @@ async function runConfigSet(interaction) {
   const newRate = interaction.options.getNumber('rate');
   const newExpress = interaction.options.getNumber('express');
   const newLowStock = interaction.options.getNumber('lowstock');
+  const newReserved = interaction.options.getInteger('reserved');
 
-  if (newRate === null && newExpress === null && newLowStock === null) {
+  if (newRate === null && newExpress === null && newLowStock === null && newReserved === null) {
     return interaction.reply({
-      content: '⚠️ Please provide at least one parameter to update: `rate`, `express`, or `lowstock`.',
+      content: '⚠️ Please provide at least one parameter to update: `rate`, `express`, `lowstock`, or `reserved`.',
       flags: EPHEMERAL,
     });
   }
@@ -115,14 +137,30 @@ async function runConfigSet(interaction) {
     );
   }
 
+  if (newReserved !== null) {
+    const oldReserved = reservedStock();
+    if (newReserved < 0) {
+      data.reservedStockOverride = null;
+      const autoReserved = queueReservedStock();
+      changes.push(
+        `• **Reserved Stock:** \`${oldReserved.toLocaleString()} R$\` ➔ **Auto (${autoReserved.toLocaleString()} R$ from queue)**`
+      );
+    } else {
+      data.reservedStockOverride = newReserved;
+      changes.push(
+        `• **Reserved Stock:** \`${oldReserved.toLocaleString()} R$\` ➔ **\`${newReserved.toLocaleString()} R$\`** *(Manual override — use \`reserved:-1\` to revert to auto)*`
+      );
+    }
+  }
+
   saveData();
 
-  // If rate was changed, refresh the stock board in the public channel
-  if (newRate !== null) {
+  // If rate or reserved stock changed, refresh the stock board in the public channel
+  if (newRate !== null || newReserved !== null) {
     try {
-      await postStockBoard(interaction.guild);
+      await postStockBoard();
     } catch (err) {
-      console.warn('[config] Could not refresh stock board after rate update:', err);
+      console.warn('[config] Could not refresh stock board after config update:', err);
     }
   }
 

@@ -43,13 +43,13 @@ function saveCopilotState(token, state) {
 }
 
 const ACTION_META = {
-  send_reply: { label: 'Send Suggested Reply', emoji: '💬', style: ButtonStyle.Primary },
-  edit_reply: { label: 'Edit & Send Reply', emoji: '✏️', style: ButtonStyle.Secondary },
-  send_balance_reminder: { label: 'Send Balance Reminder', emoji: '💰', style: ButtonStyle.Secondary },
-  ask_clear_receipt: { label: 'Ask Clearer Receipt', emoji: '🧾', style: ButtonStyle.Secondary },
-  mark_paid: { label: 'Mark Payment Received', emoji: '✅', style: ButtonStyle.Success },
-  mark_processing: { label: 'Mark Processing', emoji: '⏳', style: ButtonStyle.Success },
-  pin_vouch_reminder: { label: 'Pin Vouch Reminder', emoji: '⭐', style: ButtonStyle.Secondary },
+  send_reply: { label: 'Send Suggested Reply', style: ButtonStyle.Primary },
+  edit_reply: { label: 'Edit & Send Reply', style: ButtonStyle.Secondary },
+  send_balance_reminder: { label: 'Send Balance Reminder', style: ButtonStyle.Secondary },
+  ask_clear_receipt: { label: 'Ask Clearer Receipt', style: ButtonStyle.Secondary },
+  mark_paid: { label: 'Mark Payment Received', style: ButtonStyle.Success },
+  mark_processing: { label: 'Mark Processing', style: ButtonStyle.Success },
+  pin_vouch_reminder: { label: 'Pin Vouch Reminder', style: ButtonStyle.Secondary },
 };
 
 function buildCopilotButtons(actions, token) {
@@ -62,7 +62,6 @@ function buildCopilotButtons(actions, token) {
       new ButtonBuilder()
         .setCustomId(`copilot_act:${actionId}:${token}`)
         .setLabel(meta.label)
-        .setEmoji(meta.emoji)
         .setStyle(meta.style)
     );
   }

@@ -35,12 +35,17 @@ function loadData() {
       ratings: Array.isArray(d.ratings) ? d.ratings : [],
       expressFee: typeof d.expressFee === 'number' ? d.expressFee : null,
       lowStockThreshold: typeof d.lowStockThreshold === 'number' ? d.lowStockThreshold : null,
+      reservedStockOverride:
+        typeof d.reservedStockOverride === 'number' && !isNaN(d.reservedStockOverride)
+          ? d.reservedStockOverride
+          : null,
       transcriptIndex: Array.isArray(d.transcriptIndex) ? d.transcriptIndex : [],
       aiLearning: d.aiLearning && typeof d.aiLearning === 'object' ? d.aiLearning : { providers: {} },
       giftCards: Array.isArray(d.giftCards) ? d.giftCards : [],
       giftCardCodes: d.giftCardCodes && typeof d.giftCardCodes === 'object' ? d.giftCardCodes : {},
       giftCardChannelId: d.giftCardChannelId || null,
       giftCardMessageId: d.giftCardMessageId || null,
+      savedAccounts: d.savedAccounts && typeof d.savedAccounts === 'object' ? d.savedAccounts : {},
     };
   } catch (err) {
     // If data.json exists but is broken, keep a copy so it is not overwritten and lost
@@ -77,12 +82,14 @@ function loadData() {
       ratings: [],
       expressFee: null,
       lowStockThreshold: null,
+      reservedStockOverride: null,
       transcriptIndex: [],
       aiLearning: { providers: {} },
       giftCards: [],
       giftCardCodes: {},
       giftCardChannelId: null,
       giftCardMessageId: null,
+      savedAccounts: {},
     };
   }
 }
@@ -193,6 +200,40 @@ function recordCompletedOrder(order) {
   }
   saveData();
   return orderId;
+}
+
+// Records a completed/sent order from a queue entry with consistent financial/attribution metadata
+function recordCompletedOrderFromEntry(entry, staffUser, overrides = {}) {
+  const e = entry || {};
+  const expressFee =
+    typeof e.expressFee === 'number'
+      ? e.expressFee
+      : e.isExpress
+      ? getExpressFee()
+      : 0;
+
+  return recordCompletedOrder({
+    orderId: e.orderId,
+    channelId: e.channelId,
+    userId: e.userId,
+    type: e.type || 'robux',
+    amount: e.amount || 0,
+    price: e.price || 0,
+    gameName: e.gameName || 'Roblox',
+    label: e.label || `${e.amount || 0} Robux`,
+    username: e.username || '',
+    payeeKey: e.payeeKey || null,
+    payeeName: e.payeeName || null,
+    expressFee,
+    promoCode: e.promoCode || null,
+    promoDiscount: Number(e.promoDiscount) || 0,
+    tipAmount: Number(e.tipLoggedAmount) || 0,
+    staff: staffUser ? staffUser.username : '',
+    staffId: staffUser ? staffUser.id : null,
+    sentAt: e.sentAt || Date.now(),
+    paidAt: e.paidAt || Date.now(),
+    ...overrides,
+  });
 }
 
 // Records completion duration in minutes for rolling ETA estimation
@@ -389,6 +430,46 @@ function deductGiftCardStock(entry) {
   saveData();
 }
 
+// ---------- Saved Customer Accounts (for 1-click reorder & auto-filled forms) ----------
+function getSavedAccount(userId, productKey) {
+  if (!userId || !data.savedAccounts || !data.savedAccounts[userId]) return null;
+  const userStore = data.savedAccounts[userId];
+  if (productKey === 'robux') return userStore.robux || null;
+  return (userStore.games && userStore.games[productKey]) || null;
+}
+
+function saveUserAccount(userId, productKey, accountData) {
+  if (!userId || !productKey || !accountData) return;
+  if (!data.savedAccounts || typeof data.savedAccounts !== 'object') data.savedAccounts = {};
+  if (!data.savedAccounts[userId] || typeof data.savedAccounts[userId] !== 'object') {
+    data.savedAccounts[userId] = { robux: null, games: {} };
+  }
+  const userStore = data.savedAccounts[userId];
+  const record = { ...accountData, updatedAt: Date.now() };
+  if (productKey === 'robux') {
+    userStore.robux = record;
+  } else {
+    if (!userStore.games || typeof userStore.games !== 'object') userStore.games = {};
+    userStore.games[productKey] = record;
+  }
+  saveData();
+}
+
+function clearSavedAccount(userId, productKey) {
+  if (!userId || !data.savedAccounts || !data.savedAccounts[userId]) return false;
+  const userStore = data.savedAccounts[userId];
+  let removed = false;
+  if (productKey === 'robux' && userStore.robux) {
+    delete userStore.robux;
+    removed = true;
+  } else if (userStore.games && userStore.games[productKey]) {
+    delete userStore.games[productKey];
+    removed = true;
+  }
+  if (removed) saveData();
+  return removed;
+}
+
 module.exports = {
   data,
   saveData,
@@ -398,6 +479,7 @@ module.exports = {
   orderPriceText,
   recordStaffAction,
   recordCompletedOrder,
+  recordCompletedOrderFromEntry,
   recordCompletionDuration,
   getAverageETA,
   isBlacklisted,
@@ -415,4 +497,7 @@ module.exports = {
   deductGiftCardStock,
   getGiftCardImagePath,
   saveGiftCardImageFile,
+  getSavedAccount,
+  saveUserAccount,
+  clearSavedAccount,
 };

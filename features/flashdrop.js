@@ -16,7 +16,6 @@ const {
   CURRENCY,
   DAILY_SALE_CHANNEL_ID,
   STAFF_ROLE_ID,
-  MAX_TICKETS_PER_PRODUCT,
   GUILD_ID,
 } = require('../config');
 const client = require('../core/client');
@@ -27,6 +26,8 @@ const {
   isBlacklisted,
   generateOrderId,
   getExpressFee,
+  getSavedAccount,
+  saveUserAccount,
 } = require('../core/data');
 const {
   EPHEMERAL,
@@ -146,9 +147,8 @@ function buildFlashDropMessage(fd) {
 
   const button = new ButtonBuilder()
     .setCustomId('flashdrop_claim')
-    .setLabel('⚡ Claim Deal Now (Open Ticket)')
-    .setStyle(ButtonStyle.Success)
-    .setEmoji('⚡');
+    .setLabel('Claim Deal Now (Open Ticket)')
+    .setStyle(ButtonStyle.Success);
 
   return { embeds: [embed], components: [new ActionRowBuilder().addComponents(button)] };
 }
@@ -193,7 +193,7 @@ async function endFlashDrop(reason = 'ended') {
 
     const disabledBtn = new ButtonBuilder()
       .setCustomId('flashdrop_closed')
-      .setLabel('🔒 Sale Ended / Sold Out')
+      .setLabel('Sale Ended / Sold Out')
       .setStyle(ButtonStyle.Secondary)
       .setDisabled(true);
 
@@ -406,32 +406,35 @@ async function handleClaimButton(interaction) {
   }
 
   // Check customer open ticket limits
-  const customerTickets = data.queue.filter((e) => e.userId === interaction.user.id);
-  if (customerTickets.length >= MAX_TICKETS_PER_PRODUCT) {
+  const limitMessage = ticketLimitMessage(interaction.guild, interaction.user.id, 'robux', 'Robux');
+  if (limitMessage) {
     return interaction.reply({
-      content: ticketLimitMessage(MAX_TICKETS_PER_PRODUCT),
+      content: limitMessage,
       flags: EPHEMERAL,
     });
   }
+
+  const saved = getSavedAccount(interaction.user.id, 'robux');
+  const nameInput = new TextInputBuilder()
+    .setCustomId('account_name')
+    .setLabel('Roblox Display Name')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(true);
+  if (saved && saved.name) nameInput.setValue(String(saved.name).slice(0, 50));
+
+  const usernameInput = new TextInputBuilder()
+    .setCustomId('account_username')
+    .setLabel('Roblox Username (@handle)')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(true);
+  if (saved && saved.username) usernameInput.setValue(String(saved.username).slice(0, 50));
 
   const modal = new ModalBuilder()
     .setCustomId('flashdrop_modal')
     .setTitle('⚡ Claim Flash Sale Robux')
     .addComponents(
-      new ActionRowBuilder().addComponents(
-        new TextInputBuilder()
-          .setCustomId('account_name')
-          .setLabel('Roblox Display Name')
-          .setStyle(TextInputStyle.Short)
-          .setRequired(true)
-      ),
-      new ActionRowBuilder().addComponents(
-        new TextInputBuilder()
-          .setCustomId('account_username')
-          .setLabel('Roblox Username (@handle)')
-          .setStyle(TextInputStyle.Short)
-          .setRequired(true)
-      ),
+      new ActionRowBuilder().addComponents(nameInput),
+      new ActionRowBuilder().addComponents(usernameInput),
       new ActionRowBuilder().addComponents(
         new TextInputBuilder()
           .setCustomId('amount_value')
@@ -469,6 +472,11 @@ async function handleModalSubmit(interaction) {
       content: '⚠️ Sorry! The flash sale ended or ran out of stock while you were filling the form.',
       flags: EPHEMERAL,
     });
+  }
+
+  const limitMessage = ticketLimitMessage(interaction.guild, interaction.user.id, 'robux', 'Robux');
+  if (limitMessage) {
+    return interaction.reply({ content: limitMessage, flags: EPHEMERAL });
   }
 
   const name = interaction.fields.getTextInputValue('account_name').trim();
@@ -514,67 +522,91 @@ async function handleModalSubmit(interaction) {
     });
   }
 
+  // Re-check and reserve flash stock atomically before creating the channel (no await between check & deduction)
+  if (!fd.active || Date.now() >= fd.endsAt || fd.stock <= 0) {
+    return interaction.editReply({
+      content: '⚠️ Sorry! The flash sale ended or sold out while verifying your account.',
+    });
+  }
+  if (amount > fd.stock) {
+    return interaction.editReply({
+      content: `⚠️ Not enough flash stock left! Only **${fd.stock.toLocaleString()} Robux** remains in this flash drop.`,
+    });
+  }
+
+  fd.stock -= amount;
+  saveData();
+
   const safeName = makeSafeName(interaction.user);
   const orderId = generateOrderId();
   const position = data.queue.length + 1;
 
-  const channel = await createTicketChannel(interaction, position, safeName, 'robux');
+  let channel = null;
+  let message = null;
+  try {
+    channel = await createTicketChannel(interaction, position, safeName, 'robux');
 
-  const embed = new EmbedBuilder()
-    .setAuthor({ name: 'REVÉUX  •  FLASH SALE TICKET' })
-    .setTitle('⚡  New Flash Sale Order')
-    .setColor(0xff9900)
-    .setDescription(orderHeadline(`${amount.toLocaleString()} Robux`, formatPeso(price), '⚡'))
-    .setThumbnail(roblox?.avatarUrl || interaction.user.displayAvatarURL())
-    .addFields(
-      { name: 'Order ID', value: `\`#${orderId}\``, inline: true },
-      { name: 'Account Name', value: `\`\`\`\n${name}\n\`\`\``, inline: true },
-      { name: 'Account Username', value: `\`\`\`\n${username}\n\`\`\``, inline: true },
-      { name: 'Robux Amount', value: amount.toLocaleString(), inline: true },
-      { name: 'Price', value: `${formatPeso(price)}${expressNote}`, inline: true },
-      { name: 'Queue Position', value: isExpress ? `#1 ⚡ EXPRESS` : `#${position}`, inline: true },
-      {
-        name: '⚡  Deal Rate',
-        value: `**${CURRENCY}${fd.rate}** / 100 R$ *(Regular: ${CURRENCY}${fd.regularRate})*`,
-        inline: true,
-      },
-      { name: 'Opened by', value: `${interaction.user}` }
-    )
-    .setFooter({ text: `Order #${orderId} • Flash Sale Deal` })
-    .setTimestamp();
+    const embed = new EmbedBuilder()
+      .setAuthor({ name: 'REVÉUX  •  FLASH SALE TICKET' })
+      .setTitle('⚡  New Flash Sale Order')
+      .setColor(0xff9900)
+      .setDescription(orderHeadline(`${amount.toLocaleString()} Robux`, formatPeso(price), '⚡'))
+      .setThumbnail(roblox?.avatarUrl || interaction.user.displayAvatarURL())
+      .addFields(
+        { name: 'Order ID', value: `\`#${orderId}\``, inline: true },
+        { name: 'Account Name', value: `\`\`\`\n${name}\n\`\`\``, inline: true },
+        { name: 'Account Username', value: `\`\`\`\n${username}\n\`\`\``, inline: true },
+        { name: 'Robux Amount', value: amount.toLocaleString(), inline: true },
+        { name: 'Price', value: `${formatPeso(price)}${expressNote}`, inline: true },
+        { name: 'Queue Position', value: isExpress ? `#1 ⚡ EXPRESS` : `#${position}`, inline: true },
+        {
+          name: '⚡  Deal Rate',
+          value: `**${CURRENCY}${fd.rate}** / 100 R$ *(Regular: ${CURRENCY}${fd.regularRate})*`,
+          inline: true,
+        },
+        { name: 'Opened by', value: `${interaction.user}` }
+      )
+      .setFooter({ text: `Order #${orderId} • Flash Sale Deal` })
+      .setTimestamp();
 
-  if (isExpress) {
-    embed.addFields({
-      name: '⚡  Priority Level',
-      value: `**VIP EXPRESS QUEUE (+${CURRENCY}${expressFee})** — Prioritized at the front of the line!`,
-      inline: false,
+    if (isExpress) {
+      embed.addFields({
+        name: '⚡  Priority Level',
+        value: `**VIP EXPRESS QUEUE (+${CURRENCY}${expressFee})** — Prioritized at the front of the line!`,
+        inline: false,
+      });
+    }
+
+    if (roblox && !roblox.notFound) {
+      embed.addFields({
+        name: '👤  Roblox Profile',
+        value: `[**${roblox.displayName}** (@${roblox.name})](${roblox.profileUrl})\n*(Avatar verified above)*`,
+        inline: false,
+      });
+    }
+
+    const staffAlert = isExpress
+      ? `<@&${STAFF_ROLE_ID}> ⚡ **VIP EXPRESS FLASH ORDER** (handle immediately!)`
+      : `<@&${STAFF_ROLE_ID}>`;
+
+    message = await channel.send({
+      content: `${interaction.user} ${staffAlert}`,
+      embeds: [embed],
+      components: ticketRows('open', false, true, false, Boolean(isExpress)),
+      allowedMentions: { parse: ['users', 'roles'] },
+    });
+
+    await sendPaymentMessage(channel, formatPeso(price), `${amount.toLocaleString()} Robux (⚡ Flash Deal)`);
+  } catch (err) {
+    // Roll back reserved flash stock if channel creation or initial message fails
+    fd.stock += amount;
+    saveData();
+    if (channel) await channel.delete().catch(() => {});
+    console.error('Error creating flash drop ticket:', err);
+    return interaction.editReply({
+      content: '⚠️ Could not create your flash sale ticket right now. Your flash stock reservation was released — please try again.',
     });
   }
-
-  if (roblox && !roblox.notFound) {
-    embed.addFields({
-      name: '👤  Roblox Profile',
-      value: `[**${roblox.displayName}** (@${roblox.name})](${roblox.profileUrl})\n*(Avatar verified above)*`,
-      inline: false,
-    });
-  }
-
-  const staffAlert = isExpress
-    ? `<@&${STAFF_ROLE_ID}> ⚡ **VIP EXPRESS FLASH ORDER** (handle immediately!)`
-    : `<@&${STAFF_ROLE_ID}>`;
-
-  const message = await channel.send({
-    content: `${interaction.user} ${staffAlert}`,
-    embeds: [embed],
-    components: ticketRows('open', false),
-    allowedMentions: { parse: ['users', 'roles'] },
-  });
-
-  await sendPaymentMessage(channel, formatPeso(price), `${amount.toLocaleString()} Robux (⚡ Flash Deal)`);
-
-  // Deduct from flash stock pool
-  fd.stock -= amount;
-  saveData();
 
   // Update announcement message in #daily-sale
   try {
@@ -607,6 +639,7 @@ async function handleModalSubmit(interaction) {
     notifiedNext: false,
     shownPosition: isExpress ? `#1 ⚡ EXPRESS` : `#${position}`,
     isExpress,
+    expressFee: isExpress ? expressFee : 0,
     isFlashDrop: true,
     flashRate: fd.rate,
   };
@@ -619,6 +652,12 @@ async function handleModalSubmit(interaction) {
     data.queue.push(entry);
   }
   saveData();
+
+  saveUserAccount(interaction.user.id, 'robux', {
+    name,
+    username,
+    lastAmount: amount,
+  });
 
   // If staff is off-duty, show notice
   if (areAllStaffOffDuty()) {

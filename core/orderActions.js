@@ -9,7 +9,7 @@ const {
   ModalBuilder,
 } = require('discord.js');
 const { COLOR } = require('../config');
-const { data, saveData, formatPrice, formatPeso, recordStaffAction, recordCompletionDuration, recordCompletedOrder, recordOcrOutcome, deductGiftCardStock } = require('./data');
+const { data, saveData, formatPrice, formatPeso, recordStaffAction, recordCompletionDuration, recordCompletedOrderFromEntry, recordOcrOutcome, deductGiftCardStock } = require('./data');
 const M = require('../messages');
 const {
   EPHEMERAL,
@@ -180,18 +180,8 @@ async function markSentUnlocked(message, channel, guild, user, proof) {
       const durationMins = (entry.sentAt - entry.paidAt) / (1000 * 60);
       recordCompletionDuration(durationMins);
     }
-    const loggedOrderId = recordCompletedOrder({
-      orderId: entry.orderId,
+    const loggedOrderId = recordCompletedOrderFromEntry(entry, user, {
       channelId: channel.id,
-      userId: entry.userId,
-      type: entry.type || 'robux',
-      amount: entry.amount || 0,
-      price: entry.price || 0,
-      gameName: entry.gameName || 'Roblox',
-      label: entry.label || `${entry.amount} Robux`,
-      username: entry.username || '',
-      staff: user.username,
-      staffId: user.id,
       sentAt: entry.sentAt,
       paidAt: entry.paidAt,
     });

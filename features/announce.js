@@ -82,17 +82,14 @@ function buildPreviewPayload(token, draft) {
     new ButtonBuilder()
       .setCustomId(`announce_post:${token}`)
       .setLabel('Post Announcement')
-      .setEmoji('📢')
       .setStyle(ButtonStyle.Success),
     new ButtonBuilder()
       .setCustomId(`announce_edit:${token}`)
       .setLabel('Edit')
-      .setEmoji('✏️')
       .setStyle(ButtonStyle.Primary),
     new ButtonBuilder()
       .setCustomId(`announce_regen:${token}`)
       .setLabel('Regenerate')
-      .setEmoji('🔄')
       .setStyle(ButtonStyle.Secondary)
   );
 

@@ -183,8 +183,7 @@ async function checkUnvouchedInterval(client) {
             const vBtn = new ButtonBuilder()
               .setCustomId(`vouch_unlock:${userId}:${buyer.orderId}`)
               .setLabel('Vouch Now to Remove Penalty')
-              .setStyle(ButtonStyle.Success)
-              .setEmoji('⭐');
+              .setStyle(ButtonStyle.Success);
 
             await channel.send({
               content: `<@${userId}>`,
@@ -236,8 +235,7 @@ function buildUnvouchedBlockEmbed(buyer) {
   const button = new ButtonBuilder()
     .setCustomId(`vouch_unlock:${buyer.userId}:${orderId}`)
     .setLabel('Vouch Now to Unlock')
-    .setStyle(ButtonStyle.Success)
-    .setEmoji('⭐');
+    .setStyle(ButtonStyle.Success);
 
   return {
     embeds: [embed],

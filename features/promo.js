@@ -279,4 +279,14 @@ function applyPromoDiscount(codeStr, originalPrice, userId) {
   return { price: finalPrice, discount, promo };
 }
 
-module.exports = { commands, handle, applyPromoDiscount };
+// Consumes 1 use of a validated promo ONLY after the ticket has been created and queued.
+function commitPromoUse(promo, userId) {
+  if (!promo) return;
+  if (!promo.isPublic && promo.allowedUsers && promo.allowedUsers[userId] > 0) {
+    promo.allowedUsers[userId] -= 1;
+  }
+  promo.usedCount = (promo.usedCount || 0) + 1;
+  saveData();
+}
+
+module.exports = { commands, handle, applyPromoDiscount, commitPromoUse };

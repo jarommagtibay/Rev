@@ -277,60 +277,6 @@ async function getTextEmbedding(text) {
   return null;
 }
 
-/**
- * Fetches ALL messages from a ticket channel and formats them as a readable transcript.
- * Discord API caps at 100 per fetch, so we page backwards until we have everything.
- * skipMessageId = the main order card message to skip.
- * Returns a string transcript (oldest to newest).
- */
-async function fetchFullTicketTranscript(channel, skipMessageId = null) {
-  const allMessages = [];
-  let lastId = null;
-
-  // Page through the channel in batches of 100 (Discord API max)
-  for (let i = 0; i < 20; i++) { // safety cap: 2000 messages max
-    const options = { limit: 100 };
-    if (lastId) options.before = lastId;
-    const batch = await channel.messages.fetch(options).catch(() => null);
-    if (!batch || batch.size === 0) break;
-    allMessages.push(...batch.values());
-    lastId = batch.last()?.id;
-    if (batch.size < 100) break; // reached the beginning
-  }
-
-  // Sort oldest first
-  allMessages.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-
-  const lines = [];
-  for (const m of allMessages) {
-    if (skipMessageId && m.id === skipMessageId) continue;
-
-    const parts = [];
-    const content = (m.content || '').trim();
-    if (content) parts.push(content);
-
-    // Include embed titles, descriptions, and field values so AI sees receipt scans, payment info, etc.
-    for (const emb of (m.embeds || [])) {
-      if (emb.title) parts.push(`[${emb.title}]`);
-      if (emb.description) parts.push(emb.description.slice(0, 300));
-      for (const f of (emb.fields || emb.data?.fields || [])) {
-        parts.push(`${f.name}: ${f.value}`.slice(0, 200));
-      }
-    }
-
-    if (m.attachments?.size) parts.push(`[${m.attachments.size} attachment(s)]`);
-
-    const lineText = parts.join(' ').trim();
-    if (!lineText) continue;
-
-    const author = m.author.bot ? 'Bot' : `@${m.author.username}`;
-    const time = new Date(m.createdTimestamp).toLocaleTimeString('en-PH', { hour: '2-digit', minute: '2-digit' });
-    lines.push(`[${time}] ${author}: ${lineText.slice(0, 500)}`);
-  }
-
-  return lines.join('\n');
-}
-
 function cosineSimilarity(a, b) {
   if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || a.length === 0) return 0;
   let dot = 0;

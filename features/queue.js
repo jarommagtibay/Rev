@@ -113,6 +113,11 @@ async function holdTicket(channel, staffMember, reason = '') {
   });
 
   await refreshQueue(channel.guild);
+  if (entry.type === 'giftcard') {
+    try {
+      require('./giftcard').refreshGiftCardPanel().catch(() => {});
+    } catch {}
+  }
   return { success: true };
 }
 
@@ -163,6 +168,11 @@ async function unholdTicket(channel, staffMember, positionOption = 'front') {
   });
 
   await refreshQueue(channel.guild);
+  if (entry.type === 'giftcard') {
+    try {
+      require('./giftcard').refreshGiftCardPanel().catch(() => {});
+    } catch {}
+  }
   return { success: true };
 }
 

@@ -43,13 +43,12 @@ async function postPanel(interaction) {
     new ButtonBuilder()
       .setCustomId('buy_giftcard')
       .setLabel('Roblox Gift Card')
-      .setEmoji('🎁')
       .setStyle(ButtonStyle.Danger)
   );
   buttons.push(
     new ButtonBuilder()
       .setCustomId('check_my_order')
-      .setLabel('📋 Check My Order')
+      .setLabel('Check My Order')
       .setStyle(ButtonStyle.Secondary)
   );
 

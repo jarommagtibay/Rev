@@ -73,6 +73,7 @@ async function handleUpgradeExpress(interaction) {
     const oldPrice = Number(entry.price) || 0;
     const newPrice = Number((oldPrice + fee).toFixed(2));
     entry.isExpress = true;
+    entry.expressFee = (Number(entry.expressFee) || 0) + fee;
     entry.price = newPrice;
     saveData();
 

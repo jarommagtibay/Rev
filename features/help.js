@@ -413,7 +413,6 @@ function buildHelpComponents(category = 'overview', isUserStaff = false) {
         new ButtonBuilder()
           .setCustomId('view_staff_help')
           .setLabel('View Staff Commands')
-          .setEmoji('🛡️')
           .setStyle(ButtonStyle.Danger)
       )
     );
@@ -447,7 +446,6 @@ async function runStaffHelp(interaction) {
     new ButtonBuilder()
       .setCustomId('view_customer_help')
       .setLabel('View Customer Guide')
-      .setEmoji('📖')
       .setStyle(ButtonStyle.Secondary)
   );
 

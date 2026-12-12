@@ -19,7 +19,7 @@ const {
   robuxPrice,
   orderPriceText,
   recordStaffAction,
-  recordCompletedOrder,
+  recordCompletedOrderFromEntry,
   getGiftCards,
   findGiftCard,
   deductGiftCardStock,
@@ -50,7 +50,7 @@ const {
   vouchRow,
   postReceipt,
 } = require('../core/ticket');
-const { refreshQueue, removeFromQueue, availableStock, notEnoughStockMessage } = require('../core/queue');
+const { refreshQueue, removeFromQueue, availableStock, notEnoughStockMessage, availableGiftCardStock } = require('../core/queue');
 const { updateTicketLogOrder, updateTicketLogGameOrder } = require('../core/audit');
 const { addUnvouchedBuyer } = require('../core/unvouched');
 const {
@@ -165,10 +165,10 @@ async function showEditModal(interaction) {
 
   // ----- Roblox Gift Card order: pick from configured gift card items -----
   if (entry.type === 'giftcard') {
-    const items = getGiftCards(true);
+    const items = getGiftCards(true).filter((item) => availableGiftCardStock(item, interaction.channel.id) > 0);
     if (items.length === 0) {
       return interaction.reply({
-        content: 'No active Roblox Gift Card items are configured right now. Add items with `/giftcard add`.',
+        content: 'No active Roblox Gift Card items with available stock right now. Add items with `/giftcard add`.',
         flags: EPHEMERAL,
       });
     }
@@ -292,6 +292,11 @@ async function applyPackageEdit(interaction, entry, { gameName, newLabel, newPri
   entry.price = newPrice;
   if (itemId) entry.itemId = itemId;
   saveData();
+  if (entry.type === 'giftcard') {
+    try {
+      require('./giftcard').refreshGiftCardPanel().catch(() => {});
+    } catch {}
+  }
 
   // Update the ticket log (audit channel), not awaited, never blocks
   updateTicketLogGameOrder(
@@ -369,9 +374,9 @@ async function editGiftCardSelect(interaction) {
   }
 
   const item = findGiftCard(interaction.values[0]);
-  if (!item) {
+  if (!item || availableGiftCardStock(item, interaction.channel.id) <= 0) {
     return interaction.update({
-      content: 'That gift card item is not available anymore. Press Edit Order again.',
+      content: 'That gift card item is out of stock or no longer available. Press Edit Order again.',
       components: [],
     });
   }
@@ -547,20 +552,13 @@ async function completeOrder(interaction) {
 
     // Record order in completion log and credit staff
     const custId = (entry && entry.userId) || getCustomerId(interaction.channel);
-    const completedOrderId = recordCompletedOrder({
-      orderId: (entry && entry.orderId),
+    const completedOrderId = recordCompletedOrderFromEntry(entry, interaction.user, {
       channelId: interaction.channel.id,
       userId: custId,
       type: isRobuxOrder(embed) ? 'robux' : (entry && entry.type) || 'game',
       amount: amount || 0,
-      price: (entry && entry.price) || 0,
-      gameName: (entry && entry.gameName) || 'Roblox',
       label: (entry && entry.label) || `${amount} Robux`,
-      username: (entry && entry.username) || '',
-      staff: interaction.user.username,
-      staffId: interaction.user.id,
       sentAt: Date.now(),
-      paidAt: (entry && entry.paidAt) || Date.now(),
     });
     addUnvouchedBuyer(custId, (entry && entry.username) || '', (entry && entry.orderId) || completedOrderId, interaction.channel.id);
     recordStaffAction(interaction.user.id, interaction.user.username, 'completed');

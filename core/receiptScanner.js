@@ -1,7 +1,7 @@
 // GCash & Maya Receipt Scanner & Reference Number Extractor
 // Extracts Reference Numbers and Amounts from payment screenshots using OCR & smart regex,
 // with AI Vision fallback (Gemini / OpenAI) when OCR confidence is low.
-const { VISION_MODE } = require('../config');
+const { VISION_MODE, PAYEES } = require('../config');
 const { isVisionAvailable, analyzeReceiptWithVision } = require('./receiptVision');
 const { shouldEscalateProviderToVision } = require('./data');
 
@@ -634,6 +634,326 @@ async function extractReceiptDetails(imageBuffer, fallbackText = '', attachmentN
   };
 }
 
+// ---------- Payee Recipient Verification ----------
+const RECIPIENT_NOISE_WORDS = new Set([
+  'GCASH',
+  'MAYA',
+  'PAYMAYA',
+  'SEABANK',
+  'MARIBANK',
+  'GOTYME',
+  'BDO',
+  'BPI',
+  'UNIONBANK',
+  'METROBANK',
+  'LANDBANK',
+  'INSTAPAY',
+  'PESONET',
+  'EXPRESS',
+  'SEND',
+  'MONEY',
+  'TRANSFER',
+  'RECIPIENT',
+  'RECEIVER',
+  'ACCOUNT',
+  'NAME',
+  'NUMBER',
+  'UNKNOWN',
+  'NONE',
+  'N/A',
+]);
+
+function extractPhoneAndAccountVariants(text) {
+  if (!text) return { fullNumbers: [], last4s: [] };
+  const fullNumbers = new Set();
+  const last4s = new Set();
+
+  // Match contiguous or space/dash-separated digit sequences (e.g. "0917 123 4567", "+63 917-123-4567")
+  const matches = String(text).matchAll(/\+?\d[\d\s\-()]{6,20}\d/g);
+  for (const m of matches) {
+    const digits = m[0].replace(/\D/g, '');
+    if (digits.length < 8 || digits.length > 18) continue;
+    fullNumbers.add(digits);
+    if (/^09\d{9}$/.test(digits)) {
+      fullNumbers.add('63' + digits.slice(1));
+    } else if (/^639\d{9}$/.test(digits)) {
+      fullNumbers.add('0' + digits.slice(2));
+    }
+    last4s.add(digits.slice(-4));
+  }
+
+  return { fullNumbers: [...fullNumbers], last4s: [...last4s] };
+}
+
+function buildPayeeProfile(payee) {
+  const { fullNumbers, last4s } = extractPhoneAndAccountVariants(payee.details || '');
+  const names = new Set();
+  if (payee.name) names.add(String(payee.name).trim());
+  for (const n of payee.accountNames || []) {
+    if (n && String(n).trim()) names.add(String(n).trim());
+  }
+  // If details contains a text label/name alongside the number (e.g. "09171234567 - Juan Dela Cruz"), include it
+  const detailsTextOnly = String(payee.details || '')
+    .replace(/\+?\d[\d\s\-()]{5,}\d/g, ' ')
+    .replace(/[^A-Za-z\s.'-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (detailsTextOnly.length >= 3) {
+    names.add(detailsTextOnly);
+  }
+
+  return {
+    key: payee.key,
+    name: payee.name,
+    fullNumbers,
+    last4s,
+    names: [...names],
+    hasVerificationData: fullNumbers.length > 0 || (payee.accountNames && payee.accountNames.length > 0) || detailsTextOnly.length >= 3,
+  };
+}
+
+function tokenizeName(str, allowMask = false) {
+  const pattern = allowMask ? /[^A-Z*•\s]/g : /[^A-Z\s]/g;
+  return String(str || '')
+    .toUpperCase()
+    .replace(/[*•]+/g, (m) => (allowMask ? '*' : ' '))
+    .replace(pattern, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter((t) => t && !RECIPIENT_NOISE_WORDS.has(t.replace(/\*/g, '')));
+}
+
+function matchMaskedToken(rTok, cTok) {
+  if (!rTok || !cTok) return null;
+  if (!rTok.includes('*')) {
+    if (rTok === cTok) return { kind: 'exact', visible: rTok.length };
+    if (rTok.length === 1 && cTok.startsWith(rTok)) return { kind: 'initial', visible: 1 };
+    if (rTok.length >= 3 && cTok.startsWith(rTok)) return { kind: 'partial', visible: rTok.length };
+    return null;
+  }
+
+  const parts = rTok.split('*');
+  const prefix = parts[0] || '';
+  const suffix = parts.length > 1 ? parts[parts.length - 1] : '';
+  const visible = prefix.length + suffix.length;
+  if (visible < 1) return null;
+  if (cTok.length < visible + 1) return null;
+  if (prefix && !cTok.startsWith(prefix)) return null;
+  if (suffix && !cTok.endsWith(suffix)) return null;
+  return { kind: 'masked', visible };
+}
+
+function matchesPayeeName(receiptName, candidateName) {
+  const rRaw = String(receiptName || '').toUpperCase().replace(/[^A-Z]/g, '');
+  const cRaw = String(candidateName || '').toUpperCase().replace(/[^A-Z]/g, '');
+  if (!receiptName || !cRaw) return false;
+  if (!/[*•]/.test(receiptName) && rRaw.length >= 3 && (rRaw === cRaw || rRaw.includes(cRaw) || cRaw.includes(rRaw))) {
+    return true;
+  }
+
+  const rTokens = tokenizeName(receiptName, true);
+  const cTokens = tokenizeName(candidateName, false);
+  if (rTokens.length === 0 || cTokens.length === 0) return false;
+
+  const used = new Set();
+  let totalVisible = 0;
+  let strongMatches = 0;
+
+  for (const rt of rTokens) {
+    let matchedIdx = -1;
+    let best = null;
+    for (let i = 0; i < cTokens.length; i++) {
+      if (used.has(i)) continue;
+      const m = matchMaskedToken(rt, cTokens[i]);
+      if (m) {
+        matchedIdx = i;
+        best = m;
+        break;
+      }
+    }
+    if (matchedIdx === -1) return false;
+    used.add(matchedIdx);
+    totalVisible += best.visible;
+    if (best.kind !== 'initial') strongMatches++;
+  }
+
+  return strongMatches >= 1 && totalVisible >= 2;
+}
+
+function detectOcrRecipientLine(rawText) {
+  if (!rawText) return null;
+  const lines = String(rawText).split(/[\r\n]+/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    const inlineMatch = line.match(
+      /^(?:sent\s*to|send\s*money\s*to|transfer(?:red)?\s*to|recipient(?:\s*name)?|receiver(?:\s*name)?|account\s*name|paid\s*to|to)\s*[:\-]?\s*(.{2,60})$/i
+    );
+    if (inlineMatch) {
+      const candidate = inlineMatch[1].trim();
+      if (candidate && !RECIPIENT_NOISE_WORDS.has(candidate.toUpperCase())) {
+        return candidate;
+      }
+    }
+    if (/^(?:sent\s*to|send\s*money\s*to|transfer(?:red)?\s*to|recipient|receiver|to)\s*[:\-]?$/i.test(line) && lines[i + 1]) {
+      const next = lines[i + 1].trim();
+      if (next.length >= 2 && next.length <= 60 && !RECIPIENT_NOISE_WORDS.has(next.toUpperCase())) {
+        return next;
+      }
+    }
+  }
+  return null;
+}
+
+function matchPayeeAgainstReceipt(profile, recipientCandidate, fullText, compactDigitsText) {
+  for (const num of profile.fullNumbers) {
+    if (compactDigitsText.includes(num)) {
+      return `Account ${num.length >= 8 ? '••••' + num.slice(-4) : num}`;
+    }
+  }
+
+  for (const l4 of profile.last4s) {
+    const maskedRegex = new RegExp(`(?:[*•xX]{2,}|\\.{2,}|ending\\s*in)\\s*[-]?\\s*${l4}\\b`, 'i');
+    if (maskedRegex.test(fullText)) {
+      return `Account ••••${l4}`;
+    }
+    if (recipientCandidate && new RegExp(`\\b${l4}\\b`).test(recipientCandidate)) {
+      return `Account ••••${l4}`;
+    }
+  }
+
+  if (recipientCandidate) {
+    for (const candidateName of profile.names) {
+      if (matchesPayeeName(recipientCandidate, candidateName)) {
+        return `Name (${candidateName})`;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Cross-checks the scanned receipt's recipient / rawText against the expected payee (entry.payeeKey)
+ * and all configured shop PAYEES in config.js.
+ * @param {object} scanResult
+ * @param {object|null} entry
+ * @returns {{
+ *   status: 'match'|'wrong_payee'|'mismatch'|'unverified',
+ *   expectedPayeeKey: string|null,
+ *   expectedPayeeName: string|null,
+ *   matchedPayeeKey: string|null,
+ *   matchedPayeeName: string|null,
+ *   detectedRecipient: string|null,
+ *   matchDetail: string|null,
+ *   badge: string
+ * }}
+ */
+function verifyReceiptRecipient(scanResult, entry = null) {
+  const expectedKey = entry?.payeeKey || null;
+  const profiles = (PAYEES || []).map(buildPayeeProfile);
+  const expectedProfile = expectedKey ? profiles.find((p) => p.key === expectedKey) || null : null;
+  const expectedName = expectedProfile ? expectedProfile.name : entry?.payeeName || null;
+
+  const detectedRecipient =
+    (scanResult && scanResult.recipientName) || detectOcrRecipientLine(scanResult && scanResult.rawText) || null;
+  const fullText = `${detectedRecipient || ''}\n${(scanResult && scanResult.rawText) || ''}`;
+  const compactDigitsText = fullText.replace(/[\s\-()]/g, '');
+
+  // 1. Check expected payee first if staff already sent a QR
+  if (expectedProfile) {
+    const detail = matchPayeeAgainstReceipt(expectedProfile, detectedRecipient, fullText, compactDigitsText);
+    if (detail) {
+      return {
+        status: 'match',
+        expectedPayeeKey: expectedProfile.key,
+        expectedPayeeName: expectedProfile.name,
+        matchedPayeeKey: expectedProfile.key,
+        matchedPayeeName: expectedProfile.name,
+        detectedRecipient,
+        matchDetail: detail,
+        badge: `✅ **Matches ${expectedProfile.name}** (${detail})`,
+      };
+    }
+  }
+
+  // 2. Check all configured shop payees
+  for (const prof of profiles) {
+    if (expectedProfile && prof.key === expectedProfile.key) continue;
+    const detail = matchPayeeAgainstReceipt(prof, detectedRecipient, fullText, compactDigitsText);
+    if (detail) {
+      if (expectedProfile) {
+        return {
+          status: 'wrong_payee',
+          expectedPayeeKey: expectedProfile.key,
+          expectedPayeeName: expectedProfile.name,
+          matchedPayeeKey: prof.key,
+          matchedPayeeName: prof.name,
+          detectedRecipient,
+          matchDetail: detail,
+          badge: `🔄 **Paid to ${prof.name}** instead of **${expectedProfile.name}** (${detail})`,
+        };
+      }
+      return {
+        status: 'match',
+        expectedPayeeKey: null,
+        expectedPayeeName: null,
+        matchedPayeeKey: prof.key,
+        matchedPayeeName: prof.name,
+        detectedRecipient,
+        matchDetail: detail,
+        badge: `✅ **Matches Shop Payee: ${prof.name}** (${detail})`,
+      };
+    }
+  }
+
+  // 3. No shop payee matched — decide between hard mismatch vs unverified
+  const anyPayeeConfigured = expectedProfile
+    ? expectedProfile.hasVerificationData
+    : profiles.some((p) => p.hasVerificationData);
+
+  if (detectedRecipient && anyPayeeConfigured) {
+    return {
+      status: 'mismatch',
+      expectedPayeeKey: expectedKey,
+      expectedPayeeName: expectedName,
+      matchedPayeeKey: null,
+      matchedPayeeName: null,
+      detectedRecipient,
+      matchDetail: null,
+      badge: expectedName
+        ? `🚨 **Recipient Mismatch** — Shows \`${detectedRecipient}\`, expected **${expectedName}**`
+        : `🚨 **Unknown Recipient** — Shows \`${detectedRecipient}\` (matches no shop payee)`,
+    };
+  }
+
+  if (detectedRecipient && !anyPayeeConfigured) {
+    return {
+      status: 'unverified',
+      expectedPayeeKey: expectedKey,
+      expectedPayeeName: expectedName,
+      matchedPayeeKey: null,
+      matchedPayeeName: null,
+      detectedRecipient,
+      matchDetail: null,
+      badge: `🔍 Recipient \`${detectedRecipient}\` *(set PAYMENT_<KEY> / _NAMES in .env to auto-verify)*`,
+    };
+  }
+
+  return {
+    status: 'unverified',
+    expectedPayeeKey: expectedKey,
+    expectedPayeeName: expectedName,
+    matchedPayeeKey: null,
+    matchedPayeeName: null,
+    detectedRecipient: null,
+    matchDetail: null,
+    badge: expectedName
+      ? `🔍 Recipient not visible in receipt *(expected **${expectedName}** — verify manually)*`
+      : '🔍 Recipient not visible in receipt *(verify manually)*',
+  };
+}
+
 module.exports = {
   extractReceiptDetails,
   findReferenceNumber,
@@ -644,4 +964,5 @@ module.exports = {
   checkIsReceipt,
   checkIsFailedTransaction,
   detectProvider,
+  verifyReceiptRecipient,
 };

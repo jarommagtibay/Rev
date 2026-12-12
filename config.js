@@ -50,6 +50,7 @@ const SHOP_IMAGES = {
 //   name    shown on the button and in the QR message
 //   qrFile  QR picture, upload it next to index.js
 //   details account / GCash number shown for copying (put it in .env as PAYMENT_<KEY>)
+//   accountNames optional list of real/masked account names for receipt recipient verification (or PAYMENT_<KEY>_NAMES in .env)
 // Discord allows at most 25 buttons in a message, the ticket shows the first 5.
 const PAYEES = [
   { key: 'hixsly', name: 'Hixsly', qrFile: 'payment-qr-hixsly.png', details: process.env.PAYMENT_HIXSLY },
@@ -61,12 +62,20 @@ const PAYEES = [
     qrFile: 'payment-qr-giyu.jpg',
     details: process.env.PAYMENT_GIYU,
   },
-].map((p) => ({
-  ...p,
-  buttonLabel: p.buttonLabel || `Pay to ${p.name}`,
-  qrFile: path.join(ROOT, p.qrFile),
-  details: p.details || '',
-}));
+].map((p) => {
+  const envNames = (process.env[`PAYMENT_${p.key.toUpperCase()}_NAMES`] || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const cfgNames = Array.isArray(p.accountNames) ? p.accountNames.map((s) => String(s).trim()).filter(Boolean) : [];
+  return {
+    ...p,
+    buttonLabel: p.buttonLabel || `Pay to ${p.name}`,
+    qrFile: path.join(ROOT, p.qrFile),
+    details: p.details || '',
+    accountNames: [...new Set([...cfgNames, ...envNames])],
+  };
+});
 
 // Lookups by key (used by the payment buttons)
 const QR_FILES = Object.fromEntries(PAYEES.map((p) => [p.key, p.qrFile]));

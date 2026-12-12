@@ -9,7 +9,18 @@ const {
   TextInputStyle,
 } = require('discord.js');
 const { CURRENCY, COLOR, STAFF_ROLE_ID, SHOP_CLOSED_TEXT } = require('../config');
-const { data, saveData, formatPeso, robuxPrice, isBlacklisted, generateOrderId, getExpressFee } = require('../core/data');
+const {
+  data,
+  saveData,
+  formatPeso,
+  robuxPrice,
+  isBlacklisted,
+  generateOrderId,
+  getExpressFee,
+  getSavedAccount,
+  saveUserAccount,
+  clearSavedAccount,
+} = require('../core/data');
 const { EPHEMERAL, parseOrderAmount, ticketLimitMessage } = require('../core/helpers');
 const {
   orderHeadline,
@@ -20,7 +31,7 @@ const {
 } = require('../core/ticket');
 const { refreshQueue, availableStock, notEnoughStockMessage } = require('../core/queue');
 const { logTicketCreated } = require('../core/audit');
-const { applyPromoDiscount } = require('./promo');
+const { applyPromoDiscount, commitPromoUse } = require('./promo');
 const { getRobloxProfile } = require('../core/roblox');
 const { areAllStaffOffDuty, getOffDutyNote } = require('./duty');
 const { hasUnvouchedBuyer, getUnvouchedBuyer, buildUnvouchedBlockEmbed } = require('../core/unvouched');
@@ -37,6 +48,54 @@ function stockBlockMessage() {
     return 'All of our Robux stock is already reserved by orders in the queue. Please check back later.';
   }
   return null;
+}
+
+function buildChoicePayload(userId) {
+  const saved = getSavedAccount(userId, 'robux');
+  const choiceRow = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('buy_by_robux')
+      .setLabel('Order by Robux amount')
+      .setStyle(ButtonStyle.Danger),
+    new ButtonBuilder()
+      .setCustomId('buy_by_price')
+      .setLabel(`Order by price (${CURRENCY})`)
+      .setStyle(ButtonStyle.Danger)
+  );
+
+  const components = [choiceRow];
+  let content = 'How do you want to order?';
+
+  if (saved && saved.username) {
+    const reorderAmount = Number(saved.lastAmount) || 0;
+    const reorderPrice = reorderAmount > 0 ? formatPeso(robuxPrice(reorderAmount)) : '';
+    content =
+      `How do you want to order?\n\n` +
+      `💾 **Saved Roblox Account:** **${saved.name}** (\`@${saved.username}\`)` +
+      (reorderAmount > 0
+        ? `\n• **Last Order:** **${reorderAmount.toLocaleString()} Robux** (${reorderPrice} at current rate)`
+        : '') +
+      `\n*Tip: The buttons below automatically pre-fill your saved account, or use 1-Click Reorder!*`;
+
+    const savedRow = new ActionRowBuilder();
+    if (reorderAmount > 0) {
+      savedRow.addComponents(
+        new ButtonBuilder()
+          .setCustomId('buy_robux_reorder')
+          .setLabel(`1-Click Reorder (${reorderAmount.toLocaleString()} R$)`.slice(0, 80))
+          .setStyle(ButtonStyle.Success)
+      );
+    }
+    savedRow.addComponents(
+      new ButtonBuilder()
+        .setCustomId('clear_saved_account:robux')
+        .setLabel('Forget Saved Account')
+        .setStyle(ButtonStyle.Secondary)
+    );
+    components.push(savedRow);
+  }
+
+  return { content, components };
 }
 
 // Buy button -> ask how they want to order (Robux amount or price)
@@ -72,20 +131,8 @@ async function showChoice(interaction) {
     return interaction.reply({ content: limitMessage, flags: EPHEMERAL });
   }
 
-  const choiceRow = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId('buy_by_robux')
-      .setLabel('Order by Robux amount')
-      .setStyle(ButtonStyle.Danger),
-    new ButtonBuilder()
-      .setCustomId('buy_by_price')
-      .setLabel(`Order by price (${CURRENCY})`)
-      .setStyle(ButtonStyle.Danger)
-  );
-
   return interaction.reply({
-    content: 'How do you want to order?',
-    components: [choiceRow],
+    ...buildChoicePayload(interaction.user.id),
     flags: EPHEMERAL,
   });
 }
@@ -129,12 +176,15 @@ async function showForm(interaction, presetRobuxAmount = null) {
     .setCustomId(`robux_form:${mode}`)
     .setTitle(mode === 'robux' ? 'Order by Robux amount' : 'Order by price');
 
+  const saved = getSavedAccount(interaction.user.id, 'robux');
+
   const nameInput = new TextInputBuilder()
     .setCustomId('account_name')
     .setLabel('Account name (display name)')
     .setStyle(TextInputStyle.Short)
     .setRequired(true)
     .setMaxLength(50);
+  if (saved && saved.name) nameInput.setValue(String(saved.name).slice(0, 50));
 
   const usernameInput = new TextInputBuilder()
     .setCustomId('account_username')
@@ -142,6 +192,7 @@ async function showForm(interaction, presetRobuxAmount = null) {
     .setStyle(TextInputStyle.Short)
     .setRequired(true)
     .setMaxLength(50);
+  if (saved && saved.username) usernameInput.setValue(String(saved.username).slice(0, 50));
 
   const valueInput = new TextInputBuilder()
     .setCustomId('amount_value')
@@ -182,12 +233,21 @@ async function showForm(interaction, presetRobuxAmount = null) {
   return interaction.showModal(modal);
 }
 
-// Order form submitted -> create the private ticket channel + join the queue
-async function createTicket(interaction) {
+// Shared ticket creation for both modal form submission and 1-Click Reorder
+async function openRobuxTicket(interaction, { name, username, amount, promoCode = '', isExpress = false }) {
   if (hasUnvouchedBuyer(interaction.user.id)) {
     const buyer = getUnvouchedBuyer(interaction.user.id);
     return interaction.reply({
       ...buildUnvouchedBlockEmbed(buyer),
+      flags: EPHEMERAL,
+    });
+  }
+
+  if (isBlacklisted(interaction.user.id)) {
+    const entry = (data.blacklist || []).find((b) => b.userId === interaction.user.id);
+    const reason = entry && entry.reason ? `\nReason: **${entry.reason}**` : '';
+    return interaction.reply({
+      content: `🚫 You are blacklisted from opening tickets in this shop.${reason}`,
       flags: EPHEMERAL,
     });
   }
@@ -197,46 +257,36 @@ async function createTicket(interaction) {
     return interaction.reply({ content: SHOP_CLOSED_TEXT, flags: EPHEMERAL });
   }
 
-  const mode = interaction.customId.split(':')[1];
-  const name = interaction.fields.getTextInputValue('account_name').trim();
-  const username = interaction.fields.getTextInputValue('account_username').trim();
-  const value = interaction.fields.getTextInputValue('amount_value');
-  const promoCode = (interaction.fields.getTextInputValue('promo_code') || '').trim();
-  const expressVal = (interaction.fields.getTextInputValue('express_delivery') || '').trim().toUpperCase();
-  const isExpress = expressVal === 'YES' || expressVal === 'Y';
+  if (data.stock <= 0 || data.rate <= 0) {
+    return interaction.reply({
+      content: 'Sorry, we are out of Robux stock right now. Please check back later.',
+      flags: EPHEMERAL,
+    });
+  }
 
   const limitMessage = ticketLimitMessage(interaction.guild, interaction.user.id, 'robux', 'Robux');
   if (limitMessage) {
     return interaction.reply({ content: limitMessage, flags: EPHEMERAL });
   }
 
-  const parsed = parseOrderAmount(
-    mode === 'robux' ? value : '',
-    mode === 'price' ? value : ''
-  );
-  if (parsed.error) {
-    return interaction.reply({ content: parsed.error, flags: EPHEMERAL });
-  }
-  const amount = parsed.amount;
   // The price is decided ONCE here and saved on the queue entry, so a later rate change never reprices it
   const basePrice = robuxPrice(amount);
 
-  // Apply promo code discount if provided
+  // Validate promo code discount if provided (do NOT consume uses until ticket is queued)
   let price = basePrice;
   let promoNote = '';
+  let appliedPromo = null;
+  let promoDiscount = 0;
   if (promoCode) {
     const res = applyPromoDiscount(promoCode, basePrice, interaction.user.id);
     if (res.error) {
       return interaction.reply({ content: `⚠️ Promo Code Error: ${res.error}`, flags: EPHEMERAL });
     }
     price = res.price;
-    if (res.promo) {
-      if (res.promo.allowedUsers && res.promo.allowedUsers[interaction.user.id] > 0) {
-        res.promo.allowedUsers[interaction.user.id] -= 1;
-      }
-      res.promo.usedCount = (res.promo.usedCount || 0) + 1;
-      saveData();
-      promoNote = ` (Discounted from ${formatPeso(basePrice)} via \`${res.promo.code}\`)`;
+    promoDiscount = res.discount || 0;
+    appliedPromo = res.promo;
+    if (appliedPromo) {
+      promoNote = ` (Discounted from ${formatPeso(basePrice)} via \`${appliedPromo.code}\`)`;
     }
   }
 
@@ -273,65 +323,79 @@ async function createTicket(interaction) {
 
   const channel = await createTicketChannel(interaction, position, safeName, 'robux');
 
-  const embed = new EmbedBuilder()
-    .setAuthor({ name: 'REVÉUX  •  ORDER TICKET' })
-    .setTitle('🧾  New Robux Order')
-    .setColor(COLOR)
-    .setDescription(orderHeadline(`${amount.toLocaleString()} Robux`, formatPeso(price)))
-    .setThumbnail(roblox?.avatarUrl || interaction.user.displayAvatarURL())
-    .addFields(
-      { name: 'Order ID', value: `\`#${orderId}\``, inline: true },
-      { name: 'Account Name', value: `\`\`\`\n${name}\n\`\`\``, inline: true },
-      { name: 'Account Username', value: `\`\`\`\n${username}\n\`\`\``, inline: true },
-      { name: 'Robux Amount', value: amount.toLocaleString(), inline: true },
-      { name: 'Price', value: `${formatPeso(price)}${promoNote}${expressNote}`, inline: true },
-      { name: 'Queue Position', value: isExpress ? `#1 ⚡ EXPRESS` : `#${position}`, inline: true },
-      { name: 'Opened by', value: `${interaction.user}` }
-    )
-    .setFooter({ text: `Order #${orderId} • Rate: ${CURRENCY}${data.rate} per 100 Robux` })
-    .setTimestamp();
+  let message;
+  try {
+    const embed = new EmbedBuilder()
+      .setAuthor({ name: 'REVÉUX  •  ORDER TICKET' })
+      .setTitle('🧾  New Robux Order')
+      .setColor(COLOR)
+      .setDescription(orderHeadline(`${amount.toLocaleString()} Robux`, formatPeso(price)))
+      .setThumbnail(roblox?.avatarUrl || interaction.user.displayAvatarURL())
+      .addFields(
+        { name: 'Order ID', value: `\`#${orderId}\``, inline: true },
+        { name: 'Account Name', value: `\`\`\`\n${name}\n\`\`\``, inline: true },
+        { name: 'Account Username', value: `\`\`\`\n${username}\n\`\`\``, inline: true },
+        { name: 'Robux Amount', value: amount.toLocaleString(), inline: true },
+        { name: 'Price', value: `${formatPeso(price)}${promoNote}${expressNote}`, inline: true },
+        { name: 'Queue Position', value: isExpress ? `#1 ⚡ EXPRESS` : `#${position}`, inline: true },
+        { name: 'Opened by', value: `${interaction.user}` }
+      )
+      .setFooter({ text: `Order #${orderId} • Rate: ${CURRENCY}${data.rate} per 100 Robux` })
+      .setTimestamp();
 
-  if (isExpress) {
-    embed.addFields({
-      name: '⚡  Priority Level',
-      value: `**VIP EXPRESS QUEUE (+${CURRENCY}${expressFee})** — Prioritized at the front of the line!`,
-      inline: false,
+    if (isExpress) {
+      embed.addFields({
+        name: '⚡  Priority Level',
+        value: `**VIP EXPRESS QUEUE (+${CURRENCY}${expressFee})** — Prioritized at the front of the line!`,
+        inline: false,
+      });
+    }
+
+    if (roblox && !roblox.notFound) {
+      embed.addFields({
+        name: '👤  Roblox Profile',
+        value: `[**${roblox.displayName}** (@${roblox.name})](${roblox.profileUrl})\n*(Avatar verified above)*`,
+        inline: false,
+      });
+    } else if (roblox && roblox.notFound) {
+      embed.addFields({
+        name: '⚠️  Roblox Warning',
+        value: `No account named \`${username}\` found on Roblox! Please verify spelling before sending.`,
+        inline: false,
+      });
+    }
+
+    const staffAlert = isExpress
+      ? `<@&${STAFF_ROLE_ID}> ⚡ **VIP EXPRESS ORDER** (prioritize immediately!)`
+      : `<@&${STAFF_ROLE_ID}>`;
+
+    message = await channel.send({
+      content: `${interaction.user} ${staffAlert}`,
+      embeds: [embed],
+      components: ticketRows('open', false, true, false, Boolean(isExpress)),
+      allowedMentions: { parse: ['users', 'roles'] },
     });
+
+    await sendPaymentMessage(channel, formatPeso(price), `${amount.toLocaleString()} Robux`);
+  } catch (err) {
+    await channel.delete().catch(() => {});
+    console.error('Could not initialize Robux ticket:', err);
+    return interaction.editReply('⚠️ Could not create your ticket right now. Please try again.');
   }
 
-  if (roblox && !roblox.notFound) {
-    embed.addFields({
-      name: '👤  Roblox Profile',
-      value: `[**${roblox.displayName}** (@${roblox.name})](${roblox.profileUrl})\n*(Avatar verified above)*`,
-      inline: false,
-    });
-  } else if (roblox && roblox.notFound) {
-    embed.addFields({
-      name: '⚠️  Roblox Warning',
-      value: `No account named \`${username}\` found on Roblox! Please verify spelling before sending.`,
-      inline: false,
-    });
-  }
-
-  const staffAlert = isExpress
-    ? `<@&${STAFF_ROLE_ID}> ⚡ **VIP EXPRESS ORDER** (prioritize immediately!)`
-    : `<@&${STAFF_ROLE_ID}>`;
-
-  const message = await channel.send({
-    content: `${interaction.user} ${staffAlert}`,
-    embeds: [embed],
-    components: ticketRows('open', false, true, false, Boolean(isExpress)),
-    allowedMentions: { parse: ['users', 'roles'] },
-  });
-
-  await sendPaymentMessage(channel, formatPeso(price), `${amount.toLocaleString()} Robux`);
-
-  // Check once more right before joining the queue: another customer may have ordered while this
-  // ticket was being created. (No waiting happens between this check and the queue push below.)
+  // Check stock & promo availability once more right before committing to the queue
   const availableNow = availableStock();
   if (amount > availableNow) {
     await channel.delete().catch(() => { });
     return interaction.editReply(notEnoughStockMessage(availableNow));
+  }
+  if (appliedPromo) {
+    const promoRecheck = applyPromoDiscount(promoCode, basePrice, interaction.user.id);
+    if (promoRecheck.error) {
+      await channel.delete().catch(() => { });
+      return interaction.editReply(`⚠️ Promo Code Error: ${promoRecheck.error}`);
+    }
+    commitPromoUse(appliedPromo, interaction.user.id);
   }
 
   const entry = {
@@ -348,6 +412,9 @@ async function createTicket(interaction) {
     notifiedNext: false,
     shownPosition: isExpress ? `#1 ⚡ EXPRESS` : `#${position}`,
     isExpress,
+    expressFee: isExpress ? expressFee : 0,
+    promoCode: appliedPromo ? appliedPromo.code : null,
+    promoDiscount,
   };
 
   // Express orders are placed at the front of the active queue
@@ -359,6 +426,13 @@ async function createTicket(interaction) {
     data.queue.push(entry);
   }
   saveData();
+
+  // Save buyer's Roblox account & last amount for 1-click reorder / pre-filled forms
+  saveUserAccount(interaction.user.id, 'robux', {
+    name,
+    username,
+    lastAmount: amount,
+  });
 
   // If all staff are currently off-duty, display off-duty notice
   if (areAllStaffOffDuty()) {
@@ -407,9 +481,68 @@ async function createTicket(interaction) {
   );
 }
 
+// Order form submitted -> create the private ticket channel + join the queue
+async function createTicket(interaction) {
+  const mode = interaction.customId.split(':')[1];
+  const name = interaction.fields.getTextInputValue('account_name').trim();
+  const username = interaction.fields.getTextInputValue('account_username').trim();
+  const value = interaction.fields.getTextInputValue('amount_value');
+  const promoCode = (interaction.fields.getTextInputValue('promo_code') || '').trim();
+  const expressVal = (interaction.fields.getTextInputValue('express_delivery') || '').trim().toUpperCase();
+  const isExpress = expressVal === 'YES' || expressVal === 'Y';
+
+  const parsed = parseOrderAmount(
+    mode === 'robux' ? value : '',
+    mode === 'price' ? value : ''
+  );
+  if (parsed.error) {
+    return interaction.reply({ content: parsed.error, flags: EPHEMERAL });
+  }
+
+  return openRobuxTicket(interaction, {
+    name,
+    username,
+    amount: parsed.amount,
+    promoCode,
+    isExpress,
+  });
+}
+
+// 1-Click Reorder button -> uses saved Roblox display name, @username, and last amount
+async function reorderRobux(interaction) {
+  const saved = getSavedAccount(interaction.user.id, 'robux');
+  if (!saved || !saved.name || !saved.username || !(Number(saved.lastAmount) > 0)) {
+    return interaction.reply({
+      content: 'ℹ️ No saved Robux order found yet. Place an order once and we will save it for 1-click reorder!',
+      flags: EPHEMERAL,
+    });
+  }
+
+  return openRobuxTicket(interaction, {
+    name: saved.name,
+    username: saved.username,
+    amount: Number(saved.lastAmount),
+    promoCode: '',
+    isExpress: false,
+  });
+}
+
 async function handle(interaction) {
   if (interaction.isButton() && interaction.customId === 'buy_robux') {
     await showChoice(interaction);
+    return true;
+  }
+
+  if (interaction.isButton() && interaction.customId === 'buy_robux_reorder') {
+    await reorderRobux(interaction);
+    return true;
+  }
+
+  if (interaction.isButton() && interaction.customId === 'clear_saved_account:robux') {
+    clearSavedAccount(interaction.user.id, 'robux');
+    await interaction.update({
+      ...buildChoicePayload(interaction.user.id),
+    });
     return true;
   }
 

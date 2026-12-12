@@ -10,7 +10,7 @@ const client = require('./core/client');
 const { data, saveData } = require('./core/data');
 const { refreshQueue, removeFromQueue } = require('./core/queue');
 const { EPHEMERAL, isStaff, orderLabel } = require('./core/helpers');
-const { extractReceiptDetails, comparePaymentPrice, normalizeRefNumber } = require('./core/receiptScanner');
+const { extractReceiptDetails, comparePaymentPrice, normalizeRefNumber, verifyReceiptRecipient } = require('./core/receiptScanner');
 const { analyzeReceiptForensics } = require('./core/receiptForensics');
 const { checkUnvouchedInterval } = require('./core/unvouched');
 const { repositionSticky, clearSticky } = require('./core/sticky');
@@ -135,6 +135,11 @@ client.once(Events.ClientReady, async (c) => {
             ],
           }).catch(() => {});
           await refreshQueue(guild);
+          if (entry.type === 'giftcard') {
+            try {
+              require('./features/giftcard').refreshGiftCardPanel().catch(() => {});
+            } catch {}
+          }
         }
       }
 
@@ -182,8 +187,14 @@ client.on(Events.ChannelDelete, async (channel) => {
     delete data.giftCardCodes[channel.id];
     saveData();
   }
+  const removedEntry = data.queue.find((e) => e.channelId === channel.id);
   if (removeFromQueue(channel.id)) {
     await refreshQueue(channel.guild);
+    if (removedEntry && removedEntry.type === 'giftcard') {
+      try {
+        require('./features/giftcard').refreshGiftCardPanel().catch(() => {});
+      } catch {}
+    }
   }
 });
 
@@ -513,9 +524,11 @@ client.on(Events.MessageCreate, async (message) => {
               if (descMatch) expectedPrice = parseFloat(descMatch[1]);
             }
 
-            // Track partial / split payments on this ticket
+            const recipientCheck = verifyReceiptRecipient(scanResult, entry);
+
+            // Track partial / split payments on this ticket (skip auto-crediting if recipient mismatched external account)
             let newPaymentRecorded = false;
-            if (entry && scanResult.amountValue > 0) {
+            if (entry && scanResult.amountValue > 0 && recipientCheck.status !== 'mismatch') {
               if (!Array.isArray(entry.payments)) entry.payments = [];
               const alreadyCounted = entry.payments.some(
                 (p) =>
@@ -605,6 +618,12 @@ client.on(Events.MessageCreate, async (message) => {
                 if (forensics.riskLevel === 'high') {
                   embedColor = 0xff0000;
                   auditContent = `<@&${STAFF_ROLE_ID}> 🚨 **POSSIBLE EDITED / TAMPERED RECEIPT in #${message.channel.name}!**\n${auditContent || ''}`.trim();
+                } else if (recipientCheck.status === 'mismatch') {
+                  embedColor = 0xff0000;
+                  auditContent = `<@&${STAFF_ROLE_ID}> 🚨 **RECIPIENT MISMATCH DETECTED in #${message.channel.name}!**\n${auditContent || ''}`.trim();
+                } else if (recipientCheck.status === 'wrong_payee' && embedColor !== 0xff3333) {
+                  embedColor = 0xff9900;
+                  auditContent = `${auditContent ? auditContent + '\n' : ''}🔄 **Wrong Shop Payee in #${message.channel.name}:** Paid to **${recipientCheck.matchedPayeeName}** instead of **${recipientCheck.expectedPayeeName}**`.trim();
                 } else if (forensics.riskLevel === 'medium' && embedColor !== 0xff3333) {
                   embedColor = 0xff9900;
                 }
@@ -618,6 +637,8 @@ client.on(Events.MessageCreate, async (message) => {
                   .setTitle(
                     forensics.riskLevel === 'high'
                       ? `🚨  Tamper Alert on Receipt: #${message.channel.name}`
+                      : recipientCheck.status === 'mismatch'
+                      ? `🚨  Recipient Mismatch on Receipt: #${message.channel.name}`
                       : comparison.status === 'underpaid'
                       ? `⚠️  Receipt Scanned (Underpaid): #${message.channel.name}`
                       : paymentCount > 1 && comparison.status !== 'underpaid'
@@ -632,6 +653,7 @@ client.on(Events.MessageCreate, async (message) => {
                     splitSummaryLine +
                     `• **Order Total:** ${expectedDisplay}\n` +
                     visionExtraLines +
+                    `• **Recipient Check:** ${recipientCheck.badge}\n` +
                     `${comparisonLine}\n` +
                     `• **Tamper Check:** ${forensics.badge}${tamperReasonsText}\n` +
                     `• **Duplicate Check:** ${dupCheckText}\n` +
@@ -665,6 +687,7 @@ client.on(Events.MessageCreate, async (message) => {
                 comparison,
                 provider: scanResult.provider,
                 recipientName: scanResult.recipientName || null,
+                recipientCheck,
                 dateTime: scanResult.dateTime || null,
                 parsedBy: scanResult.parsedBy || 'OCR',
                 forensics: {
@@ -698,11 +721,27 @@ client.on(Events.MessageCreate, async (message) => {
 
       // Resolve comparison for ticket alert
       const receiptComparison = entry?.lastScannedReceipt?.comparison;
+      const recipientCheckRes = entry?.lastScannedReceipt?.recipientCheck;
       const expectedPriceVal = entry?.lastScannedReceipt?.expectedPrice;
       const totalPaidVal = entry?.amountPaid || scanResult.amountValue;
       const transferCount = entry?.payments?.length || 1;
 
-      if (receiptComparison && receiptComparison.status === 'underpaid') {
+      if (recipientCheckRes && recipientCheckRes.status === 'mismatch') {
+        await message.channel.send({
+          content: `<@${message.author.id}>`,
+          embeds: [
+            new EmbedBuilder()
+              .setColor(0xff3333)
+              .setTitle('⚠️  Payment Verification Notice: Recipient Mismatch')
+              .setDescription(
+                `The receipt you uploaded appears to show recipient **\`${recipientCheckRes.detectedRecipient}\`**, which does not match our expected shop payment account` +
+                (recipientCheckRes.expectedPayeeName ? ` (**${recipientCheckRes.expectedPayeeName}**)` : '') +
+                `.\n\nStaff has been alerted to verify this transfer manually before processing.`
+              )
+              .setTimestamp(),
+          ],
+        });
+      } else if (receiptComparison && receiptComparison.status === 'underpaid') {
         const isTopUp = transferCount > 1;
         await message.channel.send({
           content: `<@${message.author.id}>`,

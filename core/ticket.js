@@ -126,14 +126,12 @@ function ticketRows(stage, paid, canEdit = true, onHold = false, isExpress = fal
               new ButtonBuilder()
                 .setCustomId('gc_put_code')
                 .setLabel('Put Gift Code')
-                .setEmoji('🔑')
                 .setStyle(ButtonStyle.Primary),
             ]
           : []),
         new ButtonBuilder()
           .setCustomId('gc_copy_code')
           .setLabel('Copy Gift Code')
-          .setEmoji('📋')
           .setStyle(ButtonStyle.Success)
       )
     : null;
@@ -179,7 +177,7 @@ function ticketRows(stage, paid, canEdit = true, onHold = false, isExpress = fal
   );
   if (!isExpress) {
     row2.addComponents(
-      btn('upgrade_express', `⚡ Upgrade to Express (+${CURRENCY}${getExpressFee()})`, ButtonStyle.Success)
+      btn('upgrade_express', `Upgrade to Express (+${CURRENCY}${getExpressFee()})`, ButtonStyle.Success)
     );
   }
 
@@ -197,23 +195,23 @@ function vouchRow(mainMessageId) {
   return new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId(`vouch_star:1:${mainMessageId}`)
-      .setLabel('⭐ 1')
+      .setLabel('1 Star')
       .setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
       .setCustomId(`vouch_star:2:${mainMessageId}`)
-      .setLabel('⭐ 2')
+      .setLabel('2 Stars')
       .setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
       .setCustomId(`vouch_star:3:${mainMessageId}`)
-      .setLabel('⭐ 3')
+      .setLabel('3 Stars')
       .setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
       .setCustomId(`vouch_star:4:${mainMessageId}`)
-      .setLabel('⭐ 4')
+      .setLabel('4 Stars')
       .setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
       .setCustomId(`vouch_star:5:${mainMessageId}`)
-      .setLabel('⭐ 5')
+      .setLabel('5 Stars')
       .setStyle(ButtonStyle.Success)
   );
 }

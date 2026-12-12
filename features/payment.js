@@ -86,6 +86,11 @@ async function payButton(interaction) {
   }
 
   const entry = data.queue.find((e) => e.channelId === interaction.channel.id);
+  if (entry) {
+    entry.payeeKey = key;
+    entry.payeeName = QR_NAMES[key] || key;
+    saveData();
+  }
   let amountLine = '';
   if (entry && (entry.type === 'game' || entry.type === 'giftcard')) {
     amountLine = `Pay\n## ${formatPeso(entry.price)}\nfor **${entry.label}** (${entry.gameName})\n\n`;
@@ -171,11 +176,14 @@ async function runCheckReceipt(interaction) {
       : '';
 
   const embedColor =
-    scanned.isDuplicate || (scanned.forensics && scanned.forensics.riskLevel === 'high')
+    scanned.isDuplicate ||
+    (scanned.forensics && scanned.forensics.riskLevel === 'high') ||
+    (scanned.recipientCheck && scanned.recipientCheck.status === 'mismatch')
       ? 0xff0000
       : scanned.isFailed ||
         (scanned.comparison && scanned.comparison.status === 'underpaid') ||
-        (scanned.forensics && scanned.forensics.riskLevel === 'medium')
+        (scanned.forensics && scanned.forensics.riskLevel === 'medium') ||
+        (scanned.recipientCheck && scanned.recipientCheck.status === 'wrong_payee')
       ? 0xff9900
       : COLOR;
 
@@ -185,6 +193,9 @@ async function runCheckReceipt(interaction) {
           ? `\n  ↳ ${scanned.forensics.reasons.join('\n  ↳ ')}`
           : ''
       }\n`
+    : '';
+  const recipientLine = scanned.recipientCheck
+    ? `• **Recipient Check:** ${scanned.recipientCheck.badge}\n`
     : '';
   const visionLines =
     (scanned.recipientName ? `• **Recipient:** \`${scanned.recipientName}\`\n` : '') +
@@ -199,6 +210,7 @@ async function runCheckReceipt(interaction) {
       `• **Receipt Amount:** ${amountText}\n` +
       `• **Order Total:** ${expectedText}\n` +
       visionLines +
+      recipientLine +
       `• **Price Comparison:** ${comparisonBadge}\n` +
       tamperLine +
       `• **Duplicate Check:** ${dupText}\n` +

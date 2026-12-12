@@ -147,10 +147,25 @@ function removeFromQueue(channelId) {
   return data.queue.length !== before;
 }
 
-function reservedStock(excludeChannelId = null) {
+function queueReservedStock(excludeChannelId = null) {
   return data.queue
     .filter((e) => e.type !== 'game' && e.type !== 'giftcard' && !e.onHold && e.channelId !== excludeChannelId)
     .reduce((sum, e) => sum + (e.amount || 0), 0);
+}
+
+function reservedStock(excludeChannelId = null) {
+  if (typeof data.reservedStockOverride === 'number' && !isNaN(data.reservedStockOverride)) {
+    if (excludeChannelId) {
+      const excluded = data.queue.find(
+        (e) => e.channelId === excludeChannelId && e.type !== 'game' && e.type !== 'giftcard' && !e.onHold
+      );
+      if (excluded && excluded.amount > 0) {
+        return Math.max(0, data.reservedStockOverride - excluded.amount);
+      }
+    }
+    return Math.max(0, data.reservedStockOverride);
+  }
+  return queueReservedStock(excludeChannelId);
 }
 
 // Stock that is still free to order: the real stock minus every Robux order waiting in the queue.
@@ -165,4 +180,34 @@ function notEnoughStockMessage(available) {
   return `Not enough stock. We only have **${available.toLocaleString()}** Robux available${note}.`;
 }
 
-module.exports = { refreshQueue, removeFromQueue, reservedStock, availableStock, notEnoughStockMessage };
+// Counts active (non-held, not yet deducted) gift card orders in the queue for an item.
+function reservedGiftCardStock(itemOrId, excludeChannelId = null) {
+  if (!itemOrId) return 0;
+  const itemId = typeof itemOrId === 'object' ? itemOrId.id : String(itemOrId);
+  const itemName = typeof itemOrId === 'object' ? String(itemOrId.name || '').trim().toLowerCase() : '';
+  return data.queue.filter((e) => {
+    if (e.type !== 'giftcard' || e.onHold || e._stockDeducted) return false;
+    if (excludeChannelId && e.channelId === excludeChannelId) return false;
+    if (e.itemId && itemId && e.itemId === itemId) return true;
+    return !e.itemId && itemName && String(e.label || '').trim().toLowerCase() === itemName;
+  }).length;
+}
+
+// Remaining gift card stock after subtracting active reserved orders in the queue.
+// Returns Infinity for unlimited-stock items (stock == null).
+function availableGiftCardStock(item, excludeChannelId = null) {
+  if (!item || item.active === false) return 0;
+  if (item.stock == null) return Infinity;
+  return Math.max(0, Number(item.stock) - reservedGiftCardStock(item, excludeChannelId));
+}
+
+module.exports = {
+  refreshQueue,
+  removeFromQueue,
+  queueReservedStock,
+  reservedStock,
+  availableStock,
+  notEnoughStockMessage,
+  reservedGiftCardStock,
+  availableGiftCardStock,
+};

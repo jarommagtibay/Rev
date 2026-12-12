@@ -149,7 +149,7 @@ function btn(id, label, style = ButtonStyle.Danger, disabled = false) {
 }
 
 function enterRow(disabled) {
-  return new ActionRowBuilder().addComponents(btn('gw_enter', '🎉  Enter', ButtonStyle.Danger, disabled));
+  return new ActionRowBuilder().addComponents(btn('gw_enter', 'Enter', ButtonStyle.Danger, disabled));
 }
 
 function closeRow() {
