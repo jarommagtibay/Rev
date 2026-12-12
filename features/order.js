@@ -50,7 +50,7 @@ const {
   vouchRow,
   postReceipt,
 } = require('../core/ticket');
-const { refreshQueue, removeFromQueue, availableStock, notEnoughStockMessage, availableGiftCardStock } = require('../core/queue');
+const { refreshQueue, removeFromQueue, totalAvailableRobux, notEnoughStockMessage, availableGiftCardStock } = require('../core/queue');
 const { updateTicketLogOrder, updateTicketLogGameOrder } = require('../core/audit');
 const { addUnvouchedBuyer } = require('../core/unvouched');
 const {
@@ -426,7 +426,7 @@ async function editOrderForm(interaction) {
   const price = robuxPrice(amount);
 
   // Stock left after every OTHER waiting order (sub-seller orders use external stock)
-  const available = availableStock(interaction.channel.id);
+  const available = totalAvailableRobux(interaction.channel.id);
   if (!entry.isSubSeller && amount > available) {
     return interaction.reply({ content: notEnoughStockMessage(available), flags: EPHEMERAL });
   }
@@ -538,11 +538,16 @@ async function completeOrder(interaction) {
       if (!(entry && entry.isSubSeller)) {
         if (amount > data.stock) {
           return interaction.reply({
-            content: `Not enough stock to complete this order. Stock is **${data.stock.toLocaleString()}**, order needs **${amount.toLocaleString()}**. Update it with \`/${M.commandNames.setup}\`.`,
+            content: `Not enough stock to complete this order. Stock is **${data.stock.toLocaleString()}**, order needs **${amount.toLocaleString()}**. Update it with \`/config set\`.`,
             flags: EPHEMERAL,
           });
         }
         data.stock -= amount;
+      } else if ((data.subSellerStock || 0) > 0) {
+        data.subSellerStock = Math.max(0, data.subSellerStock - amount);
+        try {
+          require('./stock').postStockBoard().catch(() => {});
+        } catch {}
       }
     } else if (entry && entry.type === 'giftcard') {
       deductGiftCardStock(entry);

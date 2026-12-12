@@ -12,7 +12,7 @@ const { CURRENCY, COLOR } = require('../config');
 const M = require('../messages');
 const { data, formatPrice } = require('../core/data');
 const { EPHEMERAL, fill, parseOrderAmount } = require('../core/helpers');
-const { availableStock, reservedStock } = require('../core/queue');
+const { totalAvailableRobux, reservedStock, reservedSubSellerStock } = require('../core/queue');
 const { showForm } = require('./buy');
 
 const commands = [
@@ -55,13 +55,14 @@ async function runCalc(interaction) {
   }
   const amount = parsed.amount;
 
-  const avail = availableStock();
-  const reserved = reservedStock();
+  const avail = totalAvailableRobux();
+  const reserved = reservedStock() + reservedSubSellerStock();
+  const totalConfiguredStock = (data.stock || 0) + (data.subSellerStock || 0);
   let availability;
   if (amount <= avail) {
     availability = fill(T.inStock);
-  } else if (avail === 0 && data.stock > 0 && reserved > 0) {
-    availability = `⏳ All ${data.stock.toLocaleString()} Robux in stock is currently reserved for customers in line`;
+  } else if (avail === 0 && totalConfiguredStock > 0 && reserved > 0) {
+    availability = `⏳ All ${totalConfiguredStock.toLocaleString()} Robux in stock is currently reserved for customers in line`;
   } else if (reserved > 0) {
     availability = `⚠️ Over available stock (${avail.toLocaleString()} Robux free • ${reserved.toLocaleString()} R$ reserved in line)`;
   } else {

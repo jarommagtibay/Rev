@@ -168,15 +168,28 @@ function reservedStock(excludeChannelId = null) {
   return queueReservedStock(excludeChannelId);
 }
 
-// Stock that is still free to order: the real stock minus every Robux order waiting in the queue.
-// Held tickets do not reserve stock so active buyers are not blocked by idle/unpaid orders.
-// (Game orders do not use Robux stock.) excludeChannelId = ignore one order, used when editing it.
+// Remaining Robux stock still free to order from shop stock.
 function availableStock(excludeChannelId = null) {
   return Math.max(0, data.stock - reservedStock(excludeChannelId));
 }
 
+function reservedSubSellerStock(excludeChannelId = null) {
+  return data.queue
+    .filter((e) => e.type !== 'game' && e.type !== 'giftcard' && !e.onHold && e.isSubSeller && e.channelId !== excludeChannelId)
+    .reduce((sum, e) => sum + (e.amount || 0), 0);
+}
+
+function availableSubSellerStock(excludeChannelId = null) {
+  return Math.max(0, (data.subSellerStock || 0) - reservedSubSellerStock(excludeChannelId));
+}
+
+function totalAvailableRobux(excludeChannelId = null) {
+  return Math.max(availableStock(excludeChannelId), availableSubSellerStock(excludeChannelId));
+}
+
 function notEnoughStockMessage(available) {
-  const note = data.stock > available ? ' right now (the rest is reserved for orders already in the queue)' : '';
+  const maxPool = Math.max(data.stock || 0, data.subSellerStock || 0);
+  const note = maxPool > available ? ' right now (the rest is reserved for orders already in the queue)' : '';
   return `Not enough stock. We only have **${available.toLocaleString()}** Robux available${note}.`;
 }
 
@@ -207,6 +220,9 @@ module.exports = {
   queueReservedStock,
   reservedStock,
   availableStock,
+  reservedSubSellerStock,
+  availableSubSellerStock,
+  totalAvailableRobux,
   notEnoughStockMessage,
   reservedGiftCardStock,
   availableGiftCardStock,

@@ -37,7 +37,7 @@ const {
 } = require('./ticket');
 const { addUnvouchedBuyer } = require('./unvouched');
 const { refreshQueue, removeFromQueue } = require('./queue');
-const { checkStockAlerts } = require('../features/stock');
+const { checkStockAlerts, postStockBoard } = require('../features/stock');
 
 const PAYMENT_REQUIRED_MESSAGE =
   '⚠️ Payment has not been marked as received yet! Please verify the payment and click **Payment Received** first.';
@@ -164,11 +164,17 @@ async function markSentUnlocked(message, channel, guild, user, proof) {
   }
   if (usesShopStock && amount > data.stock) {
     return {
-      error: `Not enough stock to send this order. Stock is **${data.stock.toLocaleString()}**, order needs **${amount.toLocaleString()}**. Update it with \`/${M.commandNames.setup}\`.`,
+      error: `Not enough stock to send this order. Stock is **${data.stock.toLocaleString()}**, order needs **${amount.toLocaleString()}**. Update it with \`/config set\`.`,
     };
   }
 
-  if (usesShopStock) data.stock -= amount;
+  let subSellerStockUpdated = false;
+  if (usesShopStock) {
+    data.stock -= amount;
+  } else if (robux && entry && entry.isSubSeller && (data.subSellerStock || 0) > 0) {
+    data.subSellerStock = Math.max(0, data.subSellerStock - amount);
+    subSellerStockUpdated = true;
+  }
   if (entry) {
     if (entry.type === 'giftcard') {
       deductGiftCardStock(entry);
@@ -195,6 +201,8 @@ async function markSentUnlocked(message, channel, guild, user, proof) {
 
   if (usesShopStock) {
     checkStockAlerts(data.stock).catch(() => {});
+  } else if (subSellerStockUpdated) {
+    postStockBoard().catch(() => {});
   }
 
   setPositionField(embed, 'Sent');
@@ -298,7 +306,7 @@ async function showSentModal(interaction) {
 
   if (entry.type !== 'game' && entry.type !== 'giftcard' && !entry.isSubSeller && entry.amount > data.stock) {
     return interaction.reply({
-      content: `Not enough stock to send this order. Stock is **${data.stock.toLocaleString()}**, order needs **${entry.amount.toLocaleString()}**. Update it with \`/${M.commandNames.setup}\`.`,
+      content: `Not enough stock to send this order. Stock is **${data.stock.toLocaleString()}**, order needs **${entry.amount.toLocaleString()}**. Update it with \`/config set\`.`,
       flags: EPHEMERAL,
     });
   }

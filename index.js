@@ -526,9 +526,11 @@ client.on(Events.MessageCreate, async (message) => {
 
             const recipientCheck = verifyReceiptRecipient(scanResult, entry);
 
-            // Track partial / split payments on this ticket (skip auto-crediting if recipient mismatched external account)
+            // Track partial / split payments on this ticket (only block auto-credit on high-confidence Vision mismatch)
+            const isStrictMismatch =
+              recipientCheck.status === 'mismatch' && recipientCheck.recipientSource === 'vision';
             let newPaymentRecorded = false;
-            if (entry && scanResult.amountValue > 0 && recipientCheck.status !== 'mismatch') {
+            if (entry && scanResult.amountValue > 0 && !isStrictMismatch) {
               if (!Array.isArray(entry.payments)) entry.payments = [];
               const alreadyCounted = entry.payments.some(
                 (p) =>
@@ -618,7 +620,7 @@ client.on(Events.MessageCreate, async (message) => {
                 if (forensics.riskLevel === 'high') {
                   embedColor = 0xff0000;
                   auditContent = `<@&${STAFF_ROLE_ID}> 🚨 **POSSIBLE EDITED / TAMPERED RECEIPT in #${message.channel.name}!**\n${auditContent || ''}`.trim();
-                } else if (recipientCheck.status === 'mismatch') {
+                } else if (isStrictMismatch) {
                   embedColor = 0xff0000;
                   auditContent = `<@&${STAFF_ROLE_ID}> 🚨 **RECIPIENT MISMATCH DETECTED in #${message.channel.name}!**\n${auditContent || ''}`.trim();
                 } else if (recipientCheck.status === 'wrong_payee' && embedColor !== 0xff3333) {
@@ -637,7 +639,7 @@ client.on(Events.MessageCreate, async (message) => {
                   .setTitle(
                     forensics.riskLevel === 'high'
                       ? `🚨  Tamper Alert on Receipt: #${message.channel.name}`
-                      : recipientCheck.status === 'mismatch'
+                      : isStrictMismatch
                       ? `🚨  Recipient Mismatch on Receipt: #${message.channel.name}`
                       : comparison.status === 'underpaid'
                       ? `⚠️  Receipt Scanned (Underpaid): #${message.channel.name}`
@@ -726,7 +728,7 @@ client.on(Events.MessageCreate, async (message) => {
       const totalPaidVal = entry?.amountPaid || scanResult.amountValue;
       const transferCount = entry?.payments?.length || 1;
 
-      if (recipientCheckRes && recipientCheckRes.status === 'mismatch') {
+      if (recipientCheckRes && recipientCheckRes.status === 'mismatch' && recipientCheckRes.recipientSource === 'vision') {
         await message.channel.send({
           content: `<@${message.author.id}>`,
           embeds: [

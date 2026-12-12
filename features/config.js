@@ -1,28 +1,50 @@
-// /config -> Staff only: view or change rate, express fee, and low-stock threshold dynamically
-const { EmbedBuilder, SlashCommandBuilder } = require('discord.js');
-const { COLOR, CURRENCY } = require('../config');
-const { data, saveData, getExpressFee, getLowStockThreshold } = require('../core/data');
-const { availableStock, queueReservedStock, reservedStock } = require('../core/queue');
+// /config -> Staff only: configure shop stock, sub-seller stock, rate, express fee, low-stock threshold, reserved stock, and gift cards
+const { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, SlashCommandBuilder } = require('discord.js');
+const { COLOR, CURRENCY, STOCK_CHANNEL_ID } = require('../config');
+const { data, saveData, formatPeso, getExpressFee, getLowStockThreshold, upsertGiftCard } = require('../core/data');
+const {
+  availableStock,
+  queueReservedStock,
+  reservedStock,
+  availableSubSellerStock,
+  reservedSubSellerStock,
+} = require('../core/queue');
 const { EPHEMERAL, isStaff } = require('../core/helpers');
-const { postStockBoard } = require('./stock');
+const { postStockBoard, checkStockAlerts } = require('./stock');
 
 const commands = [
   new SlashCommandBuilder()
     .setName('config')
-    .setDescription('Staff only: view or change shop rate, express fee, low-stock threshold, and reserved stock')
+    .setDescription('Staff only: view or configure stock, sub-seller stock, rate, fees, and gift cards')
     .addSubcommand((sub) =>
       sub.setName('view').setDescription('View current live shop configuration')
     )
     .addSubcommand((sub) =>
       sub
         .setName('set')
-        .setDescription('Update shop configuration values without restarting')
+        .setDescription('Update shop stock, sub-seller stock, rate, fees, reserved stock, or gift cards')
+        .addIntegerOption((o) =>
+          o
+            .setName('stock')
+            .setDescription('Robux currently in shop stock')
+            .setRequired(false)
+            .setMinValue(0)
+            .setMaxValue(10000000)
+        )
+        .addIntegerOption((o) =>
+          o
+            .setName('subseller_stock')
+            .setDescription('Robux currently in sub-seller stock')
+            .setRequired(false)
+            .setMinValue(0)
+            .setMaxValue(10000000)
+        )
         .addNumberOption((o) =>
           o
             .setName('rate')
             .setDescription('New Robux rate per 100 R$ (e.g. 55, 60)')
             .setRequired(false)
-            .setMinValue(1)
+            .setMinValue(0)
             .setMaxValue(1000)
         )
         .addNumberOption((o) =>
@@ -44,10 +66,31 @@ const commands = [
         .addIntegerOption((o) =>
           o
             .setName('reserved')
-            .setDescription('Reserved Robux stock (-1 = auto from queue, 0+ = manual reserved amount)')
+            .setDescription('Reserved shop Robux stock (-1 = auto from queue, 0+ = manual reserved amount)')
             .setRequired(false)
             .setMinValue(-1)
             .setMaxValue(10000000)
+        )
+        .addStringOption((o) =>
+          o
+            .setName('item')
+            .setDescription('Add/update a Roblox Gift Card item name (e.g. $10 Roblox Gift Card)')
+            .setRequired(false)
+            .setMaxLength(80)
+        )
+        .addNumberOption((o) =>
+          o
+            .setName('item_price')
+            .setDescription(`Price in ${CURRENCY} for the Roblox Gift Card item`)
+            .setRequired(false)
+            .setMinValue(1)
+        )
+        .addStringOption((o) =>
+          o
+            .setName('item_note')
+            .setDescription('Optional note/description for the gift card item')
+            .setRequired(false)
+            .setMaxLength(90)
         )
     ),
 ];
@@ -60,6 +103,14 @@ async function runConfigView(interaction) {
     ? `**${effectiveReserved.toLocaleString()} R$**\n*(Manual override • Queue: ${autoReserved.toLocaleString()} R$)*`
     : `**${effectiveReserved.toLocaleString()} R$**\n*(Auto from active queue)*`;
 
+  const subTotal = data.subSellerStock || 0;
+  const subAvail = availableSubSellerStock();
+  const subReserved = reservedSubSellerStock();
+  const subValueText =
+    subReserved > 0
+      ? `**${subTotal.toLocaleString()} R$** *(${subAvail.toLocaleString()} R$ free • ${subReserved.toLocaleString()} R$ reserved)*`
+      : `**${subTotal.toLocaleString()} R$**`;
+
   const embed = new EmbedBuilder()
     .setColor(COLOR)
     .setTitle('⚙️  Shop Live Configuration')
@@ -68,6 +119,21 @@ async function runConfigView(interaction) {
       {
         name: '💎  Robux Rate',
         value: `**${CURRENCY}${data.rate || 0}** per 100 Robux`,
+        inline: true,
+      },
+      {
+        name: '📦  Shop Robux Stock',
+        value: `**${(data.stock || 0).toLocaleString()} R$** *(${availableStock().toLocaleString()} R$ free)*`,
+        inline: true,
+      },
+      {
+        name: '🤝  Sub-Seller Stock',
+        value: subValueText,
+        inline: true,
+      },
+      {
+        name: '🔒  Reserved Stock',
+        value: reservedValueText,
         inline: true,
       },
       {
@@ -84,16 +150,6 @@ async function runConfigView(interaction) {
         name: '🏬  Shop Status',
         value: data.shopOpen ? '🟢 **Open**' : '🔴 **Closed**',
         inline: true,
-      },
-      {
-        name: '📦  Current Robux Stock',
-        value: `**${(data.stock || 0).toLocaleString()} R$** *(${availableStock().toLocaleString()} R$ free)*`,
-        inline: true,
-      },
-      {
-        name: '🔒  Reserved Stock',
-        value: reservedValueText,
-        inline: true,
       }
     )
     .setFooter({ text: 'Changes applied via /config take effect instantly without restarting.' })
@@ -103,19 +159,64 @@ async function runConfigView(interaction) {
 }
 
 async function runConfigSet(interaction) {
+  const newStock = interaction.options.getInteger('stock');
+  const newSubSellerStock = interaction.options.getInteger('subseller_stock');
   const newRate = interaction.options.getNumber('rate');
   const newExpress = interaction.options.getNumber('express');
   const newLowStock = interaction.options.getNumber('lowstock');
   const newReserved = interaction.options.getInteger('reserved');
+  const itemName = interaction.options.getString('item');
+  const itemPrice = interaction.options.getNumber('item_price');
+  const itemNote = interaction.options.getString('item_note');
 
-  if (newRate === null && newExpress === null && newLowStock === null && newReserved === null) {
+  if ((itemName !== null && itemPrice === null) || (itemName === null && itemPrice !== null)) {
     return interaction.reply({
-      content: '⚠️ Please provide at least one parameter to update: `rate`, `express`, `lowstock`, or `reserved`.',
+      content: '⚠️ To add or price a Roblox Gift Card item in `/config set`, provide **both** `item` and `item_price` (or use `/giftcard add`).',
       flags: EPHEMERAL,
     });
   }
 
+  if (
+    newStock === null &&
+    newSubSellerStock === null &&
+    newRate === null &&
+    newExpress === null &&
+    newLowStock === null &&
+    newReserved === null &&
+    itemName === null
+  ) {
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('gc_btn_add')
+        .setLabel('Add Gift Card Item (Window)')
+        .setStyle(ButtonStyle.Danger)
+    );
+    return interaction.reply({
+      content:
+        `Provide at least one option to update (e.g. \`/config set stock:5000 subseller_stock:2000 rate:35\`), or click **Add Gift Card Item (Window)** below.\n` +
+        `Current: **${(data.stock || 0).toLocaleString()}** shop R$ • **${(data.subSellerStock || 0).toLocaleString()}** sub-seller R$ • **${CURRENCY}${data.rate}** per 100 R$.`,
+      components: [row],
+      flags: EPHEMERAL,
+    });
+  }
+
+  await interaction.deferReply({ flags: EPHEMERAL });
+
   const changes = [];
+
+  if (newStock !== null) {
+    const oldStock = data.stock || 0;
+    data.stock = newStock;
+    changes.push(`• **Shop Stock:** \`${oldStock.toLocaleString()} R$\` ➔ **\`${newStock.toLocaleString()} R$\`**`);
+  }
+
+  if (newSubSellerStock !== null) {
+    const oldSub = data.subSellerStock || 0;
+    data.subSellerStock = newSubSellerStock;
+    changes.push(
+      `• **Sub-Seller Stock:** \`${oldSub.toLocaleString()} R$\` ➔ **\`${newSubSellerStock.toLocaleString()} R$\`**`
+    );
+  }
 
   if (newRate !== null) {
     const oldRate = data.rate;
@@ -153,15 +254,35 @@ async function runConfigSet(interaction) {
     }
   }
 
+  if (itemName !== null && itemPrice !== null) {
+    const res = upsertGiftCard({
+      name: itemName,
+      price: itemPrice,
+      description: itemNote !== null ? itemNote : undefined,
+    });
+    if (res) {
+      try {
+        require('./giftcard').refreshGiftCardPanel().catch(() => {});
+      } catch {}
+      changes.push(
+        `• **Gift Card (${res.created ? 'Added' : 'Updated'}):** **${res.item.name}** — **${formatPeso(res.item.price)}**`
+      );
+    }
+  }
+
   saveData();
 
-  // If rate or reserved stock changed, refresh the stock board in the public channel
-  if (newRate !== null || newReserved !== null) {
-    try {
-      await postStockBoard();
-    } catch (err) {
-      console.warn('[config] Could not refresh stock board after config update:', err);
-    }
+  if (newStock !== null) {
+    checkStockAlerts(data.stock).catch(() => {});
+  }
+
+  // Refresh public stock board whenever stock, sub-seller stock, rate, or reserved changes
+  let boardNote = '';
+  if (STOCK_CHANNEL_ID && (newStock !== null || newSubSellerStock !== null || newRate !== null || newReserved !== null)) {
+    const posted = await postStockBoard();
+    boardNote = posted
+      ? '\n\n📢 The public stock board was updated.'
+      : '\n\n⚠️ Could not update the stock board. Check `STOCK_CHANNEL_ID` and bot permissions.';
   }
 
   const embed = new EmbedBuilder()
@@ -170,11 +291,11 @@ async function runConfigSet(interaction) {
     .setDescription(
       `The following settings have been updated live in memory and saved to disk:\n\n` +
         changes.join('\n') +
-        `\n\n*All active forms, ticket calculations, and alerts will use these new values immediately.*`
+        `\n\n*All active forms, ticket calculations, and alerts will use these new values immediately.*${boardNote}`
     )
     .setTimestamp();
 
-  return interaction.reply({ embeds: [embed], flags: EPHEMERAL });
+  return interaction.editReply({ embeds: [embed] });
 }
 
 async function handle(interaction) {

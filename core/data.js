@@ -12,6 +12,7 @@ function loadData() {
     const d = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
     return {
       stock: d.stock || 0,
+      subSellerStock: typeof d.subSellerStock === 'number' && !isNaN(d.subSellerStock) ? d.subSellerStock : 0,
       rate: d.rate || 0,
       queue: Array.isArray(d.queue) ? d.queue : [],
       shopOpen: d.shopOpen !== false, // open by default
@@ -60,6 +61,7 @@ function loadData() {
     }
     return {
       stock: 0,
+      subSellerStock: 0,
       rate: 0,
       queue: [],
       shopOpen: true,

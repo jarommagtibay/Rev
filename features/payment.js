@@ -178,7 +178,9 @@ async function runCheckReceipt(interaction) {
   const embedColor =
     scanned.isDuplicate ||
     (scanned.forensics && scanned.forensics.riskLevel === 'high') ||
-    (scanned.recipientCheck && scanned.recipientCheck.status === 'mismatch')
+    (scanned.recipientCheck &&
+      scanned.recipientCheck.status === 'mismatch' &&
+      scanned.recipientCheck.recipientSource === 'vision')
       ? 0xff0000
       : scanned.isFailed ||
         (scanned.comparison && scanned.comparison.status === 'underpaid') ||

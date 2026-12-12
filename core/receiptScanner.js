@@ -781,23 +781,35 @@ function matchesPayeeName(receiptName, candidateName) {
   return strongMatches >= 1 && totalVisible >= 2;
 }
 
+const NON_RECIPIENT_LINE_RE =
+  /\b(?:amount|total|sent|ref(?:erence)?|trans(?:action)?|fee|charge|balance|carbon|footprint|gco2e|download|share|receipt|successful|completed|instapay|pesonet|php)\b|[₱£$€]|\d+\.\d{2}/i;
+
+function isValidOcrRecipientCandidate(str) {
+  if (!str) return false;
+  const clean = String(str).trim();
+  if (clean.length < 2 || clean.length > 60) return false;
+  if (RECIPIENT_NOISE_WORDS.has(clean.toUpperCase())) return false;
+  if (NON_RECIPIENT_LINE_RE.test(clean)) return false;
+  return /[A-Za-z0-9]/.test(clean);
+}
+
 function detectOcrRecipientLine(rawText) {
   if (!rawText) return null;
   const lines = String(rawText).split(/[\r\n]+/);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     const inlineMatch = line.match(
-      /^(?:sent\s*to|send\s*money\s*to|transfer(?:red)?\s*to|recipient(?:\s*name)?|receiver(?:\s*name)?|account\s*name|paid\s*to|to)\s*[:\-]?\s*(.{2,60})$/i
+      /^(?:(?:sent\s+to|send\s+money\s+to|transfer(?:red)?\s+to|recipient(?:\s+name)?|receiver(?:\s+name)?|account\s+name|paid\s+to)\s*[:\-]?|to\s*[:\-])\s*(.{2,60})$/i
     );
     if (inlineMatch) {
       const candidate = inlineMatch[1].trim();
-      if (candidate && !RECIPIENT_NOISE_WORDS.has(candidate.toUpperCase())) {
+      if (isValidOcrRecipientCandidate(candidate)) {
         return candidate;
       }
     }
-    if (/^(?:sent\s*to|send\s*money\s*to|transfer(?:red)?\s*to|recipient|receiver|to)\s*[:\-]?$/i.test(line) && lines[i + 1]) {
+    if (/^(?:sent\s+to|send\s+money\s+to|transfer(?:red)?\s+to|recipient|receiver|to)\s*[:\-]?$/i.test(line) && lines[i + 1]) {
       const next = lines[i + 1].trim();
-      if (next.length >= 2 && next.length <= 60 && !RECIPIENT_NOISE_WORDS.has(next.toUpperCase())) {
+      if (isValidOcrRecipientCandidate(next)) {
         return next;
       }
     }
@@ -813,8 +825,9 @@ function matchPayeeAgainstReceipt(profile, recipientCandidate, fullText, compact
   }
 
   for (const l4 of profile.last4s) {
-    const maskedRegex = new RegExp(`(?:[*•xX]{2,}|\\.{2,}|ending\\s*in)\\s*[-]?\\s*${l4}\\b`, 'i');
-    if (maskedRegex.test(fullText)) {
+    const maskedRegex = new RegExp(`(?:[*•xX°]{2,}|\\.{2,}|ending\\s*in)\\s*[-]?\\s*${l4}\\b`, 'i');
+    const phMaskedRegex = new RegExp(`(?:\\+?63\\s*9|0?9)[*•.°o0xX\\s-]{2,14}${l4}\\b`, 'i');
+    if (maskedRegex.test(fullText) || phMaskedRegex.test(fullText)) {
       return `Account ••••${l4}`;
     }
     if (recipientCandidate && new RegExp(`\\b${l4}\\b`).test(recipientCandidate)) {
@@ -855,8 +868,10 @@ function verifyReceiptRecipient(scanResult, entry = null) {
   const expectedProfile = expectedKey ? profiles.find((p) => p.key === expectedKey) || null : null;
   const expectedName = expectedProfile ? expectedProfile.name : entry?.payeeName || null;
 
-  const detectedRecipient =
-    (scanResult && scanResult.recipientName) || detectOcrRecipientLine(scanResult && scanResult.rawText) || null;
+  const visionRecipient = scanResult && scanResult.recipientName ? scanResult.recipientName : null;
+  const ocrRecipient = !visionRecipient ? detectOcrRecipientLine(scanResult && scanResult.rawText) : null;
+  const detectedRecipient = visionRecipient || ocrRecipient || null;
+  const recipientSource = visionRecipient ? 'vision' : ocrRecipient ? 'ocr' : null;
   const fullText = `${detectedRecipient || ''}\n${(scanResult && scanResult.rawText) || ''}`;
   const compactDigitsText = fullText.replace(/[\s\-()]/g, '');
 
@@ -866,6 +881,7 @@ function verifyReceiptRecipient(scanResult, entry = null) {
     if (detail) {
       return {
         status: 'match',
+        recipientSource,
         expectedPayeeKey: expectedProfile.key,
         expectedPayeeName: expectedProfile.name,
         matchedPayeeKey: expectedProfile.key,
@@ -885,6 +901,7 @@ function verifyReceiptRecipient(scanResult, entry = null) {
       if (expectedProfile) {
         return {
           status: 'wrong_payee',
+          recipientSource,
           expectedPayeeKey: expectedProfile.key,
           expectedPayeeName: expectedProfile.name,
           matchedPayeeKey: prof.key,
@@ -896,6 +913,7 @@ function verifyReceiptRecipient(scanResult, entry = null) {
       }
       return {
         status: 'match',
+        recipientSource,
         expectedPayeeKey: null,
         expectedPayeeName: null,
         matchedPayeeKey: prof.key,
@@ -915,6 +933,7 @@ function verifyReceiptRecipient(scanResult, entry = null) {
   if (detectedRecipient && anyPayeeConfigured) {
     return {
       status: 'mismatch',
+      recipientSource,
       expectedPayeeKey: expectedKey,
       expectedPayeeName: expectedName,
       matchedPayeeKey: null,
@@ -930,6 +949,7 @@ function verifyReceiptRecipient(scanResult, entry = null) {
   if (detectedRecipient && !anyPayeeConfigured) {
     return {
       status: 'unverified',
+      recipientSource,
       expectedPayeeKey: expectedKey,
       expectedPayeeName: expectedName,
       matchedPayeeKey: null,
@@ -942,6 +962,7 @@ function verifyReceiptRecipient(scanResult, entry = null) {
 
   return {
     status: 'unverified',
+    recipientSource: null,
     expectedPayeeKey: expectedKey,
     expectedPayeeName: expectedName,
     matchedPayeeKey: null,

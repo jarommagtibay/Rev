@@ -326,7 +326,7 @@ function buildStaffHelpEmbed() {
       {
         name: '🛒  Shop & Stock Management',
         value:
-          `• \`/${c.setup} [stock] [rate] [item] [item_price]\` — Set Robux stock/rate or open Gift Card setup window\n` +
+          '• `/config set [stock] [subseller_stock] [rate] [item] [item_price]` — Set shop/sub-seller Robux stock, rate, or Gift Card items\n' +
           '• `/giftcard <add|edit|price|stock|remove|list|post>` — Manage Roblox Gift Card items (with picture window) & post to any channel\n' +
           `• \`/${c.shop} <open|close> [reason]\` — Open or close the shop (posts banner & pings ping role)\n` +
           `• \`/${c.publicstock}\` — Post or refresh the live public Robux stock board in \`#stock\`\n` +
@@ -365,7 +365,7 @@ function buildStaffHelpEmbed() {
       {
         name: '🔍  AI, Lookup & Receipt Tools',
         value:
-          '• `/config <view|set> [rate] [express] [lowstock] [reserved]` — Update rates, fees & reserved stock live\n' +
+          '• `/config <view|set> [stock] [subseller_stock] [rate] [express] [lowstock] [reserved]` — View or update all shop/sub-seller config live\n' +
           '• `/subseller [seller] [payout] [note]` — Forward buyer username, account name, Robux & price to sub-seller channel\n' +
           '• `/find [order] [user] [robloxname]` — Look up orders, receipts, and customer details\n' +
           '• `/searchlogs <query>` — Search closed ticket transcripts using natural language\n' +

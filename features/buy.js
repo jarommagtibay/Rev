@@ -29,7 +29,13 @@ const {
   createTicketChannel,
   sendPaymentMessage,
 } = require('../core/ticket');
-const { refreshQueue, availableStock, notEnoughStockMessage } = require('../core/queue');
+const {
+  refreshQueue,
+  availableStock,
+  availableSubSellerStock,
+  totalAvailableRobux,
+  notEnoughStockMessage,
+} = require('../core/queue');
 const { logTicketCreated } = require('../core/audit');
 const { applyPromoDiscount, commitPromoUse } = require('./promo');
 const { getRobloxProfile } = require('../core/roblox');
@@ -41,10 +47,10 @@ const commands = [];
 // Returns a message if nobody can order right now, otherwise null.
 // Stock that is already taken by orders waiting in the queue does not count.
 function stockBlockMessage() {
-  if (data.stock <= 0 || data.rate <= 0) {
+  if ((data.stock <= 0 && (data.subSellerStock || 0) <= 0) || data.rate <= 0) {
     return 'Sorry, we are out of Robux stock right now. Please check back later.';
   }
-  if (availableStock() <= 0) {
+  if (totalAvailableRobux() <= 0) {
     return 'All of our Robux stock is already reserved by orders in the queue. Please check back later.';
   }
   return null;
@@ -257,7 +263,7 @@ async function openRobuxTicket(interaction, { name, username, amount, promoCode 
     return interaction.reply({ content: SHOP_CLOSED_TEXT, flags: EPHEMERAL });
   }
 
-  if (data.stock <= 0 || data.rate <= 0) {
+  if ((data.stock <= 0 && (data.subSellerStock || 0) <= 0) || data.rate <= 0) {
     return interaction.reply({
       content: 'Sorry, we are out of Robux stock right now. Please check back later.',
       flags: EPHEMERAL,
@@ -298,7 +304,7 @@ async function openRobuxTicket(interaction, { name, username, amount, promoCode 
     expressNote = ` (+${CURRENCY}${expressFee} Express)`;
   }
 
-  const available = availableStock();
+  const available = totalAvailableRobux();
   if (amount > available) {
     return interaction.reply({ content: notEnoughStockMessage(available), flags: EPHEMERAL });
   }
@@ -384,11 +390,14 @@ async function openRobuxTicket(interaction, { name, username, amount, promoCode 
   }
 
   // Check stock & promo availability once more right before committing to the queue
-  const availableNow = availableStock();
+  const availableShopNow = availableStock();
+  const availableSubNow = availableSubSellerStock();
+  const availableNow = Math.max(availableShopNow, availableSubNow);
   if (amount > availableNow) {
     await channel.delete().catch(() => { });
     return interaction.editReply(notEnoughStockMessage(availableNow));
   }
+  const autoUseSubSeller = amount > availableShopNow && availableSubNow >= amount;
   if (appliedPromo) {
     const promoRecheck = applyPromoDiscount(promoCode, basePrice, interaction.user.id);
     if (promoRecheck.error) {
@@ -415,6 +424,7 @@ async function openRobuxTicket(interaction, { name, username, amount, promoCode 
     expressFee: isExpress ? expressFee : 0,
     promoCode: appliedPromo ? appliedPromo.code : null,
     promoDiscount,
+    isSubSeller: autoUseSubSeller,
   };
 
   // Express orders are placed at the front of the active queue

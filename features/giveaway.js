@@ -388,7 +388,7 @@ function buildGiveawayModal(channelId, mode) {
 }
 
 function rateMissingText() {
-  return `The Robux rate is not set yet, so I can not work out the pesos. Set it with \`/${M.commandNames.setup}\` first.`;
+  return 'The Robux rate is not set yet, so I can not work out the pesos. Set it with `/config set rate:<amount>` first.';
 }
 
 async function runGiveaway(interaction) {

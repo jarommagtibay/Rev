@@ -1,14 +1,10 @@
-// /setup -> staff sets stock and rate
 // /stock -> private reply, everyone can use it
 // /publicstock -> good-looking public stock board, staff only
-// (all wording of the public board is in messages.js)
+// (all wording of the public board is in messages.js; stock/rate configuration moved to /config)
 const fs = require('fs');
 const path = require('path');
 const {
-  ActionRowBuilder,
   AttachmentBuilder,
-  ButtonBuilder,
-  ButtonStyle,
   EmbedBuilder,
   SlashCommandBuilder,
 } = require('discord.js');
@@ -23,38 +19,17 @@ const {
 } = require('../config');
 const client = require('../core/client');
 const M = require('../messages');
-const { data, saveData, formatPrice, formatPeso, getLowStockThreshold, upsertGiftCard } = require('../core/data');
+const { data, saveData, formatPrice, getLowStockThreshold } = require('../core/data');
 const { EPHEMERAL, isStaff, fill } = require('../core/helpers');
-const { availableStock, reservedStock } = require('../core/queue');
+const {
+  availableStock,
+  reservedStock,
+  availableSubSellerStock,
+  reservedSubSellerStock,
+  totalAvailableRobux,
+} = require('../core/queue');
 
 const commands = [
-  new SlashCommandBuilder()
-    .setName(M.commandNames.setup)
-    .setDescription('Staff only: set Robux stock/rate or add & price a Roblox Gift Card item')
-    .addIntegerOption((o) =>
-      o.setName('stock').setDescription('Robux currently in stock').setMinValue(0)
-    )
-    .addNumberOption((o) =>
-      o.setName('rate').setDescription('Price per 100 Robux').setMinValue(0)
-    )
-    .addStringOption((o) =>
-      o
-        .setName('item')
-        .setDescription('Add/update a Roblox Gift Card item name (e.g. $10 Roblox Gift Card)')
-        .setMaxLength(80)
-    )
-    .addNumberOption((o) =>
-      o
-        .setName('item_price')
-        .setDescription(`Price in ${CURRENCY} for the Roblox Gift Card item`)
-        .setMinValue(1)
-    )
-    .addStringOption((o) =>
-      o
-        .setName('item_note')
-        .setDescription('Optional note/description for the gift card item')
-        .setMaxLength(90)
-    ),
   new SlashCommandBuilder()
     .setName(M.commandNames.stock)
     .setDescription('Check the current Robux stock and price (only you can see it)'),
@@ -63,92 +38,6 @@ const commands = [
     .setDescription('Staff only: post the Robux stock board publicly in this channel'),
 ];
 
-async function runSetup(interaction) {
-  if (!isStaff(interaction.member)) {
-    return interaction.reply({
-      content: 'Only staff can use this command.',
-      flags: EPHEMERAL,
-    });
-  }
-
-  const stock = interaction.options.getInteger('stock');
-  const rate = interaction.options.getNumber('rate');
-  const itemName = interaction.options.getString('item');
-  const itemPrice = interaction.options.getNumber('item_price');
-  const itemNote = interaction.options.getString('item_note');
-
-  if ((itemName !== null && itemPrice === null) || (itemName === null && itemPrice !== null)) {
-    return interaction.reply({
-      content: '⚠️ To add or price a Roblox Gift Card item in `/setup`, provide **both** `item` and `item_price` (or use `/giftcard add`).',
-      flags: EPHEMERAL,
-    });
-  }
-
-  if (stock === null && rate === null && itemName === null) {
-    const row = new ActionRowBuilder().addComponents(
-      new ButtonBuilder()
-        .setCustomId('gc_btn_add')
-        .setLabel('Add Gift Card Item (Window)')
-        .setStyle(ButtonStyle.Danger)
-    );
-    return interaction.reply({
-      content:
-        `Give at least one value, e.g. \`/${M.commandNames.setup} stock:5000 rate:35\` or click **Add Gift Card Item (Window)** below to open the popup window with picture upload!\n` +
-        `Current: **${data.stock.toLocaleString()}** Robux in stock, **${CURRENCY}${data.rate}** per 100 Robux.`,
-      components: [row],
-      flags: EPHEMERAL,
-    });
-  }
-
-  await interaction.deferReply({ flags: EPHEMERAL });
-
-  const lines = [];
-  if (stock !== null) {
-    data.stock = stock;
-    lines.push(`Stock: **${data.stock.toLocaleString()}** Robux`);
-  }
-  if (rate !== null) {
-    data.rate = rate;
-    lines.push(`Rate: **${CURRENCY}${data.rate}** per 100 Robux`);
-  }
-
-  let giftCardNote = '';
-  if (itemName !== null && itemPrice !== null) {
-    const res = upsertGiftCard({
-      name: itemName,
-      price: itemPrice,
-      description: itemNote !== null ? itemNote : undefined,
-    });
-    if (res) {
-      try {
-        require('./giftcard').refreshGiftCardPanel().catch(() => {});
-      } catch {}
-      giftCardNote = `\n🎁 ${res.created ? 'Added' : 'Updated'} Gift Card: **${res.item.name}** — **${formatPeso(res.item.price)}**`;
-    }
-  } else {
-    saveData();
-  }
-
-  if (stock !== null || rate !== null) saveData();
-
-  // Stock alerts: auto-close at 0 or warn if below threshold
-  if (stock !== null) {
-    checkStockAlerts(data.stock).catch(() => {});
-  }
-
-  // New stock or rate -> update the stock board in the stock channel right away
-  let note = '';
-  if (STOCK_CHANNEL_ID && (stock !== null || rate !== null)) {
-    const posted = await postStockBoard();
-    note = posted
-      ? '\n📢 The stock board in the stock channel was updated.'
-      : '\n⚠️ I could not post in the stock channel. Check STOCK_CHANNEL_ID and my permissions there.';
-  }
-
-  const summary = lines.length > 0 ? lines.join('\n') : '';
-  return interaction.editReply(`Updated.\n${summary}${giftCardNote}${note}`.trim());
-}
-
 // Simple stock embed for the private /stock
 function buildStockEmbed() {
   const totalOrders = data.totalOrders || 0;
@@ -156,6 +45,9 @@ function buildStockEmbed() {
   const totalRobux = data.totalRobuxDelivered || 0;
   const avail = availableStock();
   const reserved = reservedStock();
+  const subTotal = data.subSellerStock || 0;
+  const subAvail = availableSubSellerStock();
+  const subReserved = reservedSubSellerStock();
 
   let stockText;
   if (reserved > 0 && avail === 0 && data.stock > 0) {
@@ -166,7 +58,7 @@ function buildStockEmbed() {
     stockText = `${data.stock.toLocaleString()} Robux`;
   }
 
-  return new EmbedBuilder()
+  const embed = new EmbedBuilder()
     .setTitle('Robux Stock')
     .setColor(COLOR)
     .addFields(
@@ -184,18 +76,37 @@ function buildStockEmbed() {
         name: 'Rate',
         value: `${CURRENCY}${data.rate} per 100 Robux`,
         inline: true,
-      },
-      {
-        name: 'Orders in queue',
-        value: `${data.queue.length}`,
-        inline: true,
-      },
-      {
-        name: '⭐ Shop Record',
-        value: `${totalOrders.toLocaleString()} Orders  •  ${totalVouches.toLocaleString()} Vouches  •  ${totalRobux.toLocaleString()} R$ delivered`,
-        inline: false,
       }
     );
+
+  if (subTotal > 0 || subReserved > 0) {
+    const subText =
+      subReserved > 0 && subAvail === 0 && subTotal > 0
+        ? `0 available\n*(${subReserved.toLocaleString()} R$ reserved)*`
+        : subReserved > 0
+        ? `${subAvail.toLocaleString()} Robux available\n*(${subReserved.toLocaleString()} R$ reserved • ${subTotal.toLocaleString()} total)*`
+        : `${subTotal.toLocaleString()} Robux`;
+    embed.addFields({
+      name: 'Sub-seller stock',
+      value: subText,
+      inline: true,
+    });
+  }
+
+  embed.addFields(
+    {
+      name: 'Orders in queue',
+      value: `${data.queue.length}`,
+      inline: true,
+    },
+    {
+      name: '⭐ Shop Record',
+      value: `${totalOrders.toLocaleString()} Orders  •  ${totalVouches.toLocaleString()} Vouches  •  ${totalRobux.toLocaleString()} R$ delivered`,
+      inline: false,
+    }
+  );
+
+  return embed;
 }
 
 // Good-looking stock board for /publicstock
@@ -205,13 +116,17 @@ function buildPublicStock(ping = true) {
   const open = data.shopOpen;
   const avail = availableStock();
   const reserved = reservedStock();
-  const outOfStock = data.stock <= 0 || data.rate <= 0;
+  const subTotal = data.subSellerStock || 0;
+  const subAvail = availableSubSellerStock();
+  const subReserved = reservedSubSellerStock();
+  const totalAvail = totalAvailableRobux();
+  const outOfStock = (data.stock <= 0 && subTotal <= 0) || data.rate <= 0;
 
   let description;
   if (!open) description = T.descClosed;
   else if (outOfStock) description = T.descOutOfStock;
-  else if (avail === 0 && reserved > 0) {
-    description = `${T.descOpen}\n\n⏳ **All ${data.stock.toLocaleString()} Robux in stock is currently reserved for customers in line.**`;
+  else if (totalAvail === 0 && (reserved > 0 || subReserved > 0)) {
+    description = `${T.descOpen}\n\n⏳ **All ${(data.stock + subTotal).toLocaleString()} Robux in stock is currently reserved for customers in line.**`;
   } else {
     description = T.descOpen;
   }
@@ -253,10 +168,24 @@ function buildPublicStock(ping = true) {
     .setTimestamp();
   if (T.footer) embed.setFooter({ text: T.footer });
 
+  if (subTotal > 0 || subReserved > 0) {
+    const subBoardText =
+      subReserved > 0 && subAvail === 0 && subTotal > 0
+        ? `0 available (${subReserved.toLocaleString()} reserved)`
+        : subReserved > 0
+        ? `${subAvail.toLocaleString()} Robux (${subReserved.toLocaleString()} reserved)`
+        : `${subTotal.toLocaleString()} Robux`;
+    embed.addFields({
+      name: '🤝  Sub-Seller Stock',
+      value: `\`\`\`${subBoardText}\`\`\``,
+      inline: false,
+    });
+  }
+
   // Price list, only for amounts that are still free to order
-  if (!outOfStock && avail > 0) {
+  if (!outOfStock && totalAvail > 0) {
     const lines = T.priceListAmounts
-      .filter((a) => a <= avail)
+      .filter((a) => a <= totalAvail)
       .map((a) => `${a.toLocaleString().padStart(6)} Robux  →  ${formatPrice(a)}`);
     if (lines.length > 0) {
       embed.addFields({
@@ -368,10 +297,6 @@ async function runPublicStock(interaction) {
 async function handle(interaction) {
   if (!interaction.isChatInputCommand()) return false;
 
-  if (interaction.commandName === M.commandNames.setup) {
-    await runSetup(interaction);
-    return true;
-  }
   if (interaction.commandName === M.commandNames.stock) {
     await runStock(interaction);
     return true;
@@ -396,7 +321,7 @@ async function checkStockAlerts(currentStock) {
       data._zeroStockAlerted = true;
       saveData();
       await auditChan.send({
-        content: `🚨 **ROBUX OUT OF STOCK**: Robux stock reached **0**! Game credits are unaffected. Use \`/setup stock:<amount>\` to restock.`,
+        content: `🚨 **ROBUX OUT OF STOCK**: Shop Robux stock reached **0**! Game credits are unaffected. Use \`/config set stock:<amount>\` to restock.`,
       });
     } else if (currentStock > 0 && currentStock <= lowThreshold && !data._lowStockAlerted) {
       data._lowStockAlerted = true;
