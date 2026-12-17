@@ -314,6 +314,11 @@ async function runConfigSet(interaction) {
   if (newStock !== null) {
     checkStockAlerts(data.stock).catch(() => {});
   }
+  if (newSubSellerStock !== null) {
+    try {
+      require('./subseller').refreshSubSellerRoster().catch(() => {});
+    } catch {}
+  }
 
   // Refresh public stock board whenever stock, sub-seller stock, rate, or reserved changes
   let boardNote = '';

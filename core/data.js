@@ -49,6 +49,7 @@ function loadData() {
       savedAccounts: d.savedAccounts && typeof d.savedAccounts === 'object' ? d.savedAccounts : {},
       subSellerOrders: d.subSellerOrders && typeof d.subSellerOrders === 'object' ? d.subSellerOrders : {},
       subSellerBalances: d.subSellerBalances && typeof d.subSellerBalances === 'object' ? d.subSellerBalances : {},
+      subSellerRosterMessageId: d.subSellerRosterMessageId || null,
       subSellerPoolStock:
         typeof d.subSellerPoolStock === 'number' && !isNaN(d.subSellerPoolStock)
           ? Math.max(0, d.subSellerPoolStock)
@@ -106,6 +107,7 @@ function loadData() {
       savedAccounts: {},
       subSellerOrders: {},
       subSellerBalances: {},
+      subSellerRosterMessageId: null,
       subSellerPoolStock: 0,
       concierge: {},
       buyerTitles: {},

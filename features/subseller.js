@@ -134,8 +134,132 @@ const commands = [
             .setMinValue(1)
             .setMaxValue(10000000)
         )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('roster')
+        .setDescription('Staff only: post or refresh the live Sub-Seller Stock Roster in #sub-seller-channel')
     ),
 ];
+
+function getEligibleSubSellers(requiredAmount) {
+  const amt = Math.max(0, Math.floor(Number(requiredAmount) || 0));
+  const balances = getSubSellerBalances();
+  const canCover = [];
+  const partial = [];
+  for (const b of balances) {
+    const stk = Math.max(0, Number(b.stock) || 0);
+    if (stk <= 0) continue;
+    if (amt > 0 && stk >= amt) canCover.push(b);
+    else partial.push(b);
+  }
+  return { canCover, partial };
+}
+
+function buildSubSellerRosterPayload() {
+  const balances = getSubSellerBalances();
+  const totalSub = data.subSellerStock || 0;
+  const availSub = availableSubSellerStock();
+  const reservedSub = reservedSubSellerStock();
+  const pool = Math.max(0, Number(data.subSellerPoolStock) || 0);
+
+  const activeLines = balances
+    .filter((b) => (Number(b.stock) || 0) > 0)
+    .map((b) => {
+      const updated = b.updatedAt ? ` *(<t:${Math.floor(b.updatedAt / 1000)}:R>)*` : '';
+      return `🟢 <@${b.userId}> — **${Number(b.stock).toLocaleString()} R$**${updated}`;
+    });
+
+  const emptySellers = balances.filter((b) => (Number(b.stock) || 0) <= 0);
+  if (emptySellers.length > 0) {
+    activeLines.push(
+      `⚫ **Out of Stock:** ${emptySellers.slice(0, 10).map((b) => `<@${b.userId}>`).join(', ')}` +
+        (emptySellers.length > 10 ? ` *+${emptySellers.length - 10} more*` : '')
+    );
+  }
+
+  if (pool > 0) {
+    activeLines.push(`📦 **General / Unassigned Pool:** **${pool.toLocaleString()} R$**`);
+  }
+
+  const pendingOrders = Object.values(data.subSellerOrders || {}).filter((o) => o && o.status !== 'delivered');
+
+  const embed = new EmbedBuilder()
+    .setColor(COLOR)
+    .setTitle('📊  Live Sub-Seller Stock Roster')
+    .setDescription(
+      activeLines.length > 0
+        ? activeLines.join('\n').slice(0, 3900)
+        : '*No sub-seller stock recorded yet. Click **Update My Stock** below or run `/mystock set`!*'
+    )
+    .addFields(
+      {
+        name: 'Available Pool',
+        value: `**${availSub.toLocaleString()} R$**`,
+        inline: true,
+      },
+      {
+        name: 'Reserved in Queue',
+        value: `**${reservedSub.toLocaleString()} R$**`,
+        inline: true,
+      },
+      {
+        name: 'Total / Pending',
+        value: `**${totalSub.toLocaleString()} R$** • \`${pendingOrders.length}\` pending`,
+        inline: true,
+      }
+    )
+    .setFooter({ text: 'Private to #sub-seller-channel • Auto-updates on /mystock & deliveries' })
+    .setTimestamp();
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('subseller_roster_mystock')
+      .setLabel('Update My Stock')
+      .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId('subseller_roster_refresh')
+      .setLabel('Refresh')
+      .setStyle(ButtonStyle.Secondary)
+  );
+
+  return { embeds: [embed], components: [row] };
+}
+
+let refreshingRoster = false;
+async function refreshSubSellerRoster({ repost = false } = {}) {
+  if (!SUB_SELLER_CHANNEL_ID || refreshingRoster) return null;
+  refreshingRoster = true;
+  try {
+    const subChannel = await client.channels.fetch(SUB_SELLER_CHANNEL_ID).catch(() => null);
+    if (!subChannel) return null;
+
+    const payload = buildSubSellerRosterPayload();
+
+    if (!repost && data.subSellerRosterMessageId) {
+      const existingMsg = await subChannel.messages.fetch(data.subSellerRosterMessageId).catch(() => null);
+      if (existingMsg) {
+        await existingMsg.edit(payload);
+        return existingMsg;
+      }
+    }
+
+    if (repost && data.subSellerRosterMessageId) {
+      const oldMsg = await subChannel.messages.fetch(data.subSellerRosterMessageId).catch(() => null);
+      if (oldMsg) await oldMsg.delete().catch(() => {});
+    }
+
+    const posted = await subChannel.send(payload);
+    data.subSellerRosterMessageId = posted.id;
+    saveData();
+    return posted;
+  } catch (err) {
+    console.warn('[subseller] Could not refresh sub-seller roster:', err.message || err);
+    return null;
+  } finally {
+    refreshingRoster = false;
+  }
+}
 
 function cleanFieldValue(val) {
   return String(val || '')
@@ -283,6 +407,24 @@ function buildSubSellerEmbed(record) {
     ? `Claimed by <@${record.claimedById}> — In Progress`
     : 'Pending Delivery';
 
+  let stockMatchLine = null;
+  if (!isDelivered && !record.useShopStock && record.amount > 0) {
+    const { canCover, partial } = getEligibleSubSellers(record.amount);
+    if (canCover.length > 0) {
+      const list = canCover
+        .slice(0, 6)
+        .map((b) => `<@${b.userId}> (${Number(b.stock).toLocaleString()} R$)`)
+        .join(', ');
+      stockMatchLine = `• **Have Enough Stock:** 🟢 ${list}${canCover.length > 6 ? ` *+${canCover.length - 6} more*` : ''}`;
+    } else if (partial.length > 0) {
+      const list = partial
+        .slice(0, 5)
+        .map((b) => `<@${b.userId}> (${Number(b.stock).toLocaleString()} R$)`)
+        .join(', ');
+      stockMatchLine = `• **Stock Match:** 🟡 No single seller has ${record.amount.toLocaleString()} R$ (Split: ${list})`;
+    }
+  }
+
   const lines = [
     `• **Order ID:** \`#${record.orderId}\``,
     record.ticketChannelId ? `• **Ticket:** <#${record.ticketChannelId}>` : null,
@@ -294,6 +436,7 @@ function buildSubSellerEmbed(record) {
       : `• **Order Price:** **${record.priceText || formatPeso(record.priceValue || 0)}**`,
     typeof record.payout === 'number' ? `• **Sub-Seller Payout:** **${payoutText}**` : null,
     record.subSellerId ? `• **Assigned Sub-Seller:** <@${record.subSellerId}>` : null,
+    stockMatchLine,
     isClaimed ? `• **Claimed By:** <@${record.claimedById}>` : null,
     `• **Stock Source:** ${record.useShopStock ? 'Shop Stock' : 'Sub-Seller Stock (Shop stock not deducted)'}`,
     record.note ? `• **Note:** ${record.note}` : null,
@@ -496,8 +639,15 @@ async function forwardTicketToSubSeller(channel, forwardedByUser, opts = {}) {
   const embed = buildSubSellerEmbed(record);
   const row = buildSubSellerButtons(record);
 
+  const eligibleUsers =
+    !sellerUser && !useShopStock && amount > 0
+      ? getEligibleSubSellers(amount).canCover.map((b) => b.userId)
+      : [];
+
   const pingContent = sellerUser
     ? `${sellerUser} — New order ready for fulfillment:`
+    : eligibleUsers.length > 0
+    ? `${eligibleUsers.map((id) => `<@${id}>`).join(' ')} — New order ready (**${amount.toLocaleString()} R$**):`
     : SUB_SELLER_ROLE_ID
     ? `<@&${SUB_SELLER_ROLE_ID}> — New order ready for fulfillment:`
     : undefined;
@@ -508,6 +658,8 @@ async function forwardTicketToSubSeller(channel, forwardedByUser, opts = {}) {
     components: [row],
     allowedMentions: sellerUser
       ? { users: [sellerUser.id] }
+      : eligibleUsers.length > 0
+      ? { users: eligibleUsers }
       : SUB_SELLER_ROLE_ID
       ? { roles: [SUB_SELLER_ROLE_ID] }
       : { parse: [] },
@@ -556,6 +708,7 @@ async function forwardTicketToSubSeller(channel, forwardedByUser, opts = {}) {
     await refreshQueue(channel.guild).catch(() => {});
     postStockBoard().catch(() => {});
   }
+  refreshSubSellerRoster().catch(() => {});
 
   const unpaidWarning =
     resolved.embed && !isPaid(EmbedBuilder.from(resolved.embed))
@@ -637,6 +790,27 @@ async function runMyStockCommand(interaction) {
   const existing = (data.subSellerBalances && data.subSellerBalances[interaction.user.id]) || null;
   const currentOwn = existing ? Math.max(0, Number(existing.stock) || 0) : 0;
 
+  if (sub === 'roster') {
+    if (!isStaff(interaction.member)) {
+      return interaction.reply({
+        content: 'Only staff can post or repost the Sub-Seller Stock Roster.',
+        flags: EPHEMERAL,
+      });
+    }
+    if (!SUB_SELLER_CHANNEL_ID) {
+      return interaction.reply({
+        content: '⚠️ `SUB_SELLER_CHANNEL_ID` is not configured.',
+        flags: EPHEMERAL,
+      });
+    }
+    await interaction.deferReply({ flags: EPHEMERAL });
+    const msg = await refreshSubSellerRoster({ repost: true });
+    if (!msg) {
+      return interaction.editReply('⚠️ Could not post the Sub-Seller Stock Roster. Check channel permissions.');
+    }
+    return interaction.editReply(`✅ Posted live Sub-Seller Stock Roster in <#${SUB_SELLER_CHANNEL_ID}> (${msg.url}).`);
+  }
+
   if (sub === 'set' || sub === 'add' || sub === 'remove') {
     const amt = interaction.options.getInteger('amount');
     let nextStock = currentOwn;
@@ -646,6 +820,7 @@ async function runMyStockCommand(interaction) {
 
     setSubSellerBalance(interaction.user.id, interaction.user.username, nextStock);
     postStockBoard().catch(() => {});
+    refreshSubSellerRoster().catch(() => {});
 
     const valueNote = data.rate > 0 ? ` (${formatPrice(nextStock)} at shop rate ${CURRENCY}${data.rate}/100 R$)` : '';
     return interaction.reply({
@@ -857,6 +1032,8 @@ async function completeSubSellerCard(
       console.warn('[subseller] Could not notify audit channel:', err.message || err);
     }
   }
+
+  refreshSubSellerRoster().catch(() => {});
 }
 
 async function handleSentButton(interaction) {
@@ -1126,10 +1303,23 @@ async function handleClaimButton(interaction) {
   record.claimedAt = Date.now();
   saveData();
 
-  return interaction.update({
+  await interaction.update({
     embeds: [buildSubSellerEmbed(record)],
     components: [buildSubSellerButtons(record)],
   });
+
+  if (!record.useShopStock && record.amount > 0) {
+    const ownEntry = data.subSellerBalances && data.subSellerBalances[interaction.user.id];
+    const ownStock = ownEntry ? Math.max(0, Number(ownEntry.stock) || 0) : 0;
+    if (ownStock < record.amount) {
+      await interaction.followUp({
+        content:
+          `⚠️ Reminder: Your recorded \`/mystock\` is **${ownStock.toLocaleString()} R$**, which is less than this order's **${record.amount.toLocaleString()} R$**.\n` +
+          `If you actually have enough stock, update it with \`/mystock set\` (or click **Update My Stock** on the roster) so staff knows!`,
+        flags: EPHEMERAL,
+      }).catch(() => {});
+    }
+  }
 }
 
 async function handleForwardButton(interaction) {
@@ -1203,11 +1393,64 @@ async function handle(interaction) {
       await handleForwardButton(interaction);
       return true;
     }
+    if (interaction.customId === 'subseller_roster_mystock') {
+      if (!isAuthorizedSubSeller(interaction.member, interaction.user.id, null)) {
+        await interaction.reply({ content: 'Only sub-sellers or staff can update sub-seller stock.', flags: EPHEMERAL });
+        return true;
+      }
+      const cur = (data.subSellerBalances && data.subSellerBalances[interaction.user.id]?.stock) || 0;
+      const modal = new ModalBuilder()
+        .setCustomId('subseller_roster_modal')
+        .setTitle('Update Your Sub-Seller Stock');
+      modal.addComponents(
+        new ActionRowBuilder().addComponents(
+          new TextInputBuilder()
+            .setCustomId('roster_stock_amount')
+            .setLabel('Your Exact Available Robux Stock')
+            .setPlaceholder('e.g. 2500')
+            .setValue(String(cur))
+            .setStyle(TextInputStyle.Short)
+            .setRequired(true)
+            .setMaxLength(10)
+        )
+      );
+      await interaction.showModal(modal);
+      return true;
+    }
+    if (interaction.customId === 'subseller_roster_refresh') {
+      if (!isAuthorizedSubSeller(interaction.member, interaction.user.id, null)) {
+        await interaction.reply({ content: 'Only sub-sellers or staff can refresh this roster.', flags: EPHEMERAL });
+        return true;
+      }
+      await interaction.update(buildSubSellerRosterPayload());
+      return true;
+    }
   }
 
   if (interaction.isModalSubmit()) {
     if (interaction.customId.startsWith('subseller_copy_modal:')) {
       await interaction.reply({ content: 'Closed.', flags: EPHEMERAL });
+      return true;
+    }
+    if (interaction.customId === 'subseller_roster_modal') {
+      if (!isAuthorizedSubSeller(interaction.member, interaction.user.id, null)) {
+        await interaction.reply({ content: 'Only sub-sellers or staff can update sub-seller stock.', flags: EPHEMERAL });
+        return true;
+      }
+      const raw = (interaction.fields.getTextInputValue('roster_stock_amount') || '').replace(/,/g, '').trim();
+      if (!/^\d+$/.test(raw)) {
+        await interaction.reply({ content: 'Please enter a valid whole number (0 or higher).', flags: EPHEMERAL });
+        return true;
+      }
+      const nextStock = Math.min(10000000, parseInt(raw, 10));
+      const prev = (data.subSellerBalances && data.subSellerBalances[interaction.user.id]?.stock) || 0;
+      setSubSellerBalance(interaction.user.id, interaction.user.username, nextStock);
+      postStockBoard().catch(() => {});
+      refreshSubSellerRoster().catch(() => {});
+      await interaction.reply({
+        content: `✅ Updated your sub-seller stock: \`${prev.toLocaleString()} R$\` ➔ **\`${nextStock.toLocaleString()} R$\`**.`,
+        flags: EPHEMERAL,
+      });
       return true;
     }
     if (
@@ -1222,4 +1465,4 @@ async function handle(interaction) {
   return false;
 }
 
-module.exports = { commands, handle, forwardTicketToSubSeller };
+module.exports = { commands, handle, forwardTicketToSubSeller, refreshSubSellerRoster };

@@ -328,10 +328,18 @@ async function markSentUnlocked(message, channel, guild, user, proof, opts = {})
   if (isSplit) {
     checkStockAlerts(data.stock).catch(() => {});
     postStockBoard().catch(() => {});
+    if (subSellerStockUpdated) {
+      try {
+        require('../features/subseller').refreshSubSellerRoster().catch(() => {});
+      } catch {}
+    }
   } else if (usesShopStock) {
     checkStockAlerts(data.stock).catch(() => {});
   } else if (subSellerStockUpdated) {
     postStockBoard().catch(() => {});
+    try {
+      require('../features/subseller').refreshSubSellerRoster().catch(() => {});
+    } catch {}
   }
 
   setPositionField(embed, 'Sent');
