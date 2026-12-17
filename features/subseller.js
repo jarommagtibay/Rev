@@ -28,6 +28,12 @@ const {
   getSubSellerStatus,
   setSubSellerStatus,
   deductSubSellerStock,
+  getSubSellerRate,
+  setSubSellerRate,
+  setDefaultSubSellerRate,
+  recordSubSellerPayout,
+  getSubSellerLedger,
+  settleSubSellerPayouts,
 } = require('../core/data');
 const { EPHEMERAL, isStaff, orderLabel } = require('../core/helpers');
 const { refreshQueue, availableSubSellerStock, reservedSubSellerStock } = require('../core/queue');
@@ -172,6 +178,63 @@ const commands = [
     )
     .addSubcommand((sub) =>
       sub.setName('view').setDescription('View availability status of all sub-sellers')
+    ),
+  new SlashCommandBuilder()
+    .setName('mypayout')
+    .setDescription('Sub-sellers & staff: view your pending payout earnings, supplier rate, and order breakdown'),
+  new SlashCommandBuilder()
+    .setName('payouts')
+    .setDescription('Staff only: manage sub-seller supplier rates, unpaid payouts, profit margins, and settlements')
+    .addSubcommand((sub) =>
+      sub
+        .setName('view')
+        .setDescription('View pending sub-seller payouts, profit margins, and rates')
+        .addUserOption((o) =>
+          o.setName('seller').setDescription('View detailed ledger for one sub-seller (optional)').setRequired(false)
+        )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('rate')
+        .setDescription('Set a sub-seller’s supplier rate per 100 Robux')
+        .addUserOption((o) =>
+          o.setName('seller').setDescription('Sub-seller user').setRequired(true)
+        )
+        .addNumberOption((o) =>
+          o
+            .setName('rate_per_100')
+            .setDescription(`Supplier rate per 100 R$ in ${CURRENCY} (0 = remove custom rate)`)
+            .setRequired(true)
+            .setMinValue(0)
+            .setMaxValue(1000)
+        )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('default_rate')
+        .setDescription('Set a fallback default supplier rate per 100 Robux for sub-sellers without a custom rate')
+        .addNumberOption((o) =>
+          o
+            .setName('rate_per_100')
+            .setDescription(`Default supplier rate per 100 R$ in ${CURRENCY} (0 = clear default)`)
+            .setRequired(true)
+            .setMinValue(0)
+            .setMaxValue(1000)
+        )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('settle')
+        .setDescription('Mark all pending payouts for a sub-seller as paid and log settlement')
+        .addUserOption((o) =>
+          o.setName('seller').setDescription('Sub-seller to pay / settle').setRequired(true)
+        )
+        .addStringOption((o) =>
+          o.setName('note').setDescription('Optional payment ref or GCash note').setRequired(false).setMaxLength(150)
+        )
+        .addAttachmentOption((o) =>
+          o.setName('proof').setDescription('Optional GCash/Maya payout receipt screenshot').setRequired(false)
+        )
     ),
 ];
 
@@ -1069,6 +1132,297 @@ async function runSubDutyCommand(interaction) {
   });
 }
 
+function recordPayoutForDispatch(record, sellerUser, splitSlice = null) {
+  if (!record || !sellerUser) return null;
+  const robuxAmt = splitSlice ? Number(splitSlice.amount) || 0 : Number(record.amount) || 0;
+  const totalOrderRobux = Number(record.amount) || robuxAmt || 1;
+  const fullPrice = Number(record.priceValue) || 0;
+
+  let slicePrice = fullPrice;
+  let manualSlicePayout = typeof record.payout === 'number' ? record.payout : null;
+
+  if (splitSlice && totalOrderRobux > 0) {
+    const ratio = robuxAmt / totalOrderRobux;
+    slicePrice = Math.round(fullPrice * ratio * 100) / 100;
+    if (typeof manualSlicePayout === 'number') {
+      manualSlicePayout = Math.round(manualSlicePayout * ratio * 100) / 100;
+    }
+  }
+
+  const payoutKey = splitSlice
+    ? `${record.id}:split:${sellerUser.id}:${splitSlice.sentAt || splitSlice.claimedAt || Date.now()}`
+    : `${record.id}:full:${sellerUser.id}`;
+
+  return recordSubSellerPayout({
+    sellerId: sellerUser.id,
+    sellerName: sellerUser.username,
+    orderId: record.orderId,
+    recordId: record.id,
+    payoutKey,
+    robuxAmount: robuxAmt,
+    customerPrice: slicePrice,
+    manualPayout: manualSlicePayout,
+    useShopStock: Boolean(record.useShopStock),
+  });
+}
+
+async function runMyPayoutCommand(interaction) {
+  if (!isAuthorizedSubSeller(interaction.member, interaction.user.id, null)) {
+    return interaction.reply({
+      content: 'Only sub-sellers or staff can use `/mypayout`.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  const [ledger] = getSubSellerLedger(interaction.user.id);
+  const rateInfo = getSubSellerRate(interaction.user.id);
+  const rateLabel =
+    rateInfo.ratePer100 != null
+      ? `**${CURRENCY}${rateInfo.ratePer100} / 100 R$**${rateInfo.isDefault ? ' *(default rate)*' : ''}`
+      : '*Not set yet (ask staff to set via `/payouts rate`)*';
+
+  const recentUnpaid = (ledger?.unsettledEntries || [])
+    .slice(-6)
+    .reverse()
+    .map((p) => {
+      const amtText = p.rateMissing ? '*Rate unset*' : `**${formatPeso(p.payoutAmount)}**`;
+      return `• \`#${p.orderId}\` — **${p.robuxAmount.toLocaleString()} R$** → ${amtText} *(<t:${Math.floor(p.createdAt / 1000)}:R>)*`;
+    });
+
+  const recentSettlements = (data.subSellerSettlements || [])
+    .filter((s) => s && s.sellerId === interaction.user.id)
+    .slice(-3)
+    .reverse()
+    .map((s) => `• ✅ **${formatPeso(s.totalPaid)}** (${s.orderCount} orders • ${s.robuxTotal.toLocaleString()} R$) — <t:${Math.floor(s.settledAt / 1000)}:R>`);
+
+  const embed = new EmbedBuilder()
+    .setColor(COLOR)
+    .setTitle(`💰  My Sub-Seller Payouts — ${interaction.user.username}`)
+    .addFields(
+      {
+        name: 'Pending Payout Owed',
+        value: `**${formatPeso(ledger?.pendingPayout || 0)}**\n*(${ledger?.pendingOrders || 0} orders • ${(ledger?.pendingRobux || 0).toLocaleString()} R$)*`,
+        inline: true,
+      },
+      {
+        name: 'Lifetime Settled',
+        value: `**${formatPeso(ledger?.settledPayout || 0)}**\n*(${ledger?.settledOrders || 0} orders • ${(ledger?.settledRobux || 0).toLocaleString()} R$)*`,
+        inline: true,
+      },
+      {
+        name: 'Supplier Rate',
+        value: rateLabel,
+        inline: true,
+      },
+      {
+        name: 'Unsettled Orders (Recent)',
+        value: recentUnpaid.length > 0 ? recentUnpaid.join('\n').slice(0, 1024) : '*No unsettled orders right now!*',
+        inline: false,
+      }
+    )
+    .setFooter({ text: 'Auto-tracked when you deliver orders in #sub-seller-channel' })
+    .setTimestamp();
+
+  if (recentSettlements.length > 0) {
+    embed.addFields({
+      name: 'Recent Settlements',
+      value: recentSettlements.join('\n').slice(0, 1024),
+      inline: false,
+    });
+  }
+
+  return interaction.reply({ embeds: [embed], flags: EPHEMERAL });
+}
+
+async function runPayoutsCommand(interaction) {
+  if (!isStaff(interaction.member)) {
+    return interaction.reply({
+      content: 'Only staff can manage `/payouts`.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  const sub = interaction.options.getSubcommand();
+
+  if (sub === 'rate') {
+    const seller = interaction.options.getUser('seller');
+    const rate = interaction.options.getNumber('rate_per_100');
+    const res = setSubSellerRate(seller.id, seller.username, rate);
+    if (!res) {
+      return interaction.reply({
+        content: `Cleared custom supplier rate for ${seller}. ${
+          data.subSellerDefaultRate ? `They will use the default rate (**${CURRENCY}${data.subSellerDefaultRate}/100 R$**).` : ''
+        }`,
+        flags: EPHEMERAL,
+      });
+    }
+    return interaction.reply({
+      content: `✅ Set supplier rate for ${seller}: **${CURRENCY}${res.ratePer100} per 100 Robux**.`,
+      flags: EPHEMERAL,
+    });
+  }
+
+  if (sub === 'default_rate') {
+    const rate = interaction.options.getNumber('rate_per_100');
+    const res = setDefaultSubSellerRate(rate);
+    if (!res) {
+      return interaction.reply({
+        content: 'Cleared the default sub-seller supplier rate.',
+        flags: EPHEMERAL,
+      });
+    }
+    return interaction.reply({
+      content: `✅ Set default sub-seller supplier rate to **${CURRENCY}${res} per 100 Robux**.`,
+      flags: EPHEMERAL,
+    });
+  }
+
+  if (sub === 'settle') {
+    const seller = interaction.options.getUser('seller');
+    const note = (interaction.options.getString('note') || '').trim();
+    const proof = interaction.options.getAttachment('proof');
+    if (proof && !(proof.contentType || '').startsWith('image/')) {
+      return interaction.reply({
+        content: 'Proof attachment must be an image (PNG or JPG).',
+        flags: EPHEMERAL,
+      });
+    }
+
+    await interaction.deferReply({ flags: EPHEMERAL });
+    const settled = settleSubSellerPayouts(seller.id, interaction.user, {
+      note,
+      proofUrl: proof ? proof.url : null,
+    });
+
+    if (!settled) {
+      return interaction.editReply(`ℹ️ ${seller} has **no unsettled payout orders** right now.`);
+    }
+
+    const slipEmbed = new EmbedBuilder()
+      .setColor(0x00c853)
+      .setTitle('💸  Sub-Seller Payout Settled')
+      .setDescription(
+        `Your pending sub-seller payouts have been settled by **${interaction.user.username}**!\n\n` +
+          `• **Total Paid:** **${formatPeso(settled.totalPaid)}**\n` +
+          `• **Orders Settled:** \`${settled.orderCount}\` (${settled.robuxTotal.toLocaleString()} R$)\n` +
+          (note ? `• **Note / Ref:** ${note}\n` : '')
+      )
+      .setFooter({ text: `Settlement #${settled.settlement.id}` })
+      .setTimestamp();
+
+    const dmOpts = { embeds: [slipEmbed] };
+    if (proof) {
+      const ext = (path.extname(proof.name || '') || '.png').toLowerCase();
+      const fileName = `payout-proof${ext}`;
+      slipEmbed.setImage(`attachment://${fileName}`);
+      dmOpts.files = [new AttachmentBuilder(proof.url, { name: fileName })];
+    }
+
+    let dmSent = false;
+    try {
+      await seller.send(dmOpts);
+      dmSent = true;
+    } catch {
+      dmSent = false;
+    }
+
+    return interaction.editReply(
+      `✅ Settled **${formatPeso(settled.totalPaid)}** for ${seller} (**${settled.orderCount}** orders • **${settled.robuxTotal.toLocaleString()} R$**).` +
+        (dmSent ? '\n📩 Sent payout receipt slip via DM.' : '\n*(Could not DM seller — DMs may be closed.)*')
+    );
+  }
+
+  // sub === 'view'
+  const sellerFilter = interaction.options.getUser('seller');
+  const rows = getSubSellerLedger(sellerFilter ? sellerFilter.id : null);
+
+  if (sellerFilter) {
+    const r = rows[0];
+    const rateText =
+      r.ratePer100 != null
+        ? `${CURRENCY}${r.ratePer100}/100 R$${r.rateIsDefault ? ' *(default)*' : ''}`
+        : '*Unset*';
+    const orderLines = r.unsettledEntries
+      .slice(-10)
+      .reverse()
+      .map(
+        (p) =>
+          `• \`#${p.orderId}\` — ${p.robuxAmount.toLocaleString()} R$ • Payout: ${
+            p.rateMissing ? '*No rate*' : `**${formatPeso(p.payoutAmount)}**`
+          } • Profit: **${formatPeso(p.profitAmount)}**`
+      );
+
+    return interaction.reply({
+      embeds: [
+        new EmbedBuilder()
+          .setColor(COLOR)
+          .setTitle(`📒  Sub-Seller Ledger — ${sellerFilter.username}`)
+          .addFields(
+            { name: 'Pending Payout', value: `**${formatPeso(r.pendingPayout)}** (${r.pendingOrders} orders)`, inline: true },
+            { name: 'Pending Shop Profit', value: `**${formatPeso(r.pendingProfit)}**`, inline: true },
+            { name: 'Supplier Rate', value: rateText, inline: true },
+            { name: 'Total Settled', value: `**${formatPeso(r.settledPayout)}** (${r.settledRobux.toLocaleString()} R$)`, inline: true },
+            { name: 'Lifetime Profit', value: `**${formatPeso(r.totalProfit)}**`, inline: true },
+            {
+              name: 'Unsettled Orders (Latest 10)',
+              value: orderLines.length > 0 ? orderLines.join('\n').slice(0, 1024) : '*All caught up — no pending orders!*',
+              inline: false,
+            }
+          )
+          .setTimestamp(),
+      ],
+      flags: EPHEMERAL,
+    });
+  }
+
+  let totalPendingPayout = 0;
+  let totalPendingProfit = 0;
+  let totalPendingRevenue = 0;
+  let missingRateSellers = 0;
+
+  const lines = rows
+    .filter((r) => r.pendingOrders > 0 || r.settledOrders > 0 || r.ratePer100 != null)
+    .slice(0, 15)
+    .map((r) => {
+      totalPendingPayout += r.pendingPayout;
+      totalPendingProfit += r.pendingProfit;
+      totalPendingRevenue += r.pendingRevenue;
+      if (r.rateMissingCount > 0) missingRateSellers += 1;
+      const rateBadge = r.ratePer100 != null ? `${CURRENCY}${r.ratePer100}/100` : 'No rate';
+      return (
+        `• <@${r.sellerId}> \`${rateBadge}\` — Pending: **${formatPeso(r.pendingPayout)}** ` +
+        `(${r.pendingOrders} orders • ${r.pendingRobux.toLocaleString()} R$) • Profit: **${formatPeso(r.pendingProfit)}**`
+      );
+    });
+
+  const defaultNote = data.subSellerDefaultRate
+    ? `${CURRENCY}${data.subSellerDefaultRate}/100 R$`
+    : '*Not set*';
+  const warnNote =
+    missingRateSellers > 0
+      ? `\n\n⚠️ *${missingRateSellers} seller(s) have deliveries with no supplier rate — run \`/payouts rate\` or \`/payouts default_rate\`.*`
+      : '';
+
+  return interaction.reply({
+    embeds: [
+      new EmbedBuilder()
+        .setColor(COLOR)
+        .setTitle('💰  Sub-Seller Payouts & Profit Ledger')
+        .setDescription(
+          (lines.length > 0 ? lines.join('\n') : '*No sub-seller deliveries logged in the ledger yet.*') + warnNote
+        )
+        .addFields(
+          { name: 'Total Unpaid Payouts', value: `**${formatPeso(Math.round(totalPendingPayout * 100) / 100)}**`, inline: true },
+          { name: 'Shop Profit (Unsettled)', value: `**${formatPeso(Math.round(totalPendingProfit * 100) / 100)}**`, inline: true },
+          { name: 'Default Rate', value: defaultNote, inline: true }
+        )
+        .setFooter({ text: 'Use /payouts settle @seller to mark paid' })
+        .setTimestamp(),
+    ],
+    flags: EPHEMERAL,
+  });
+}
+
 async function handleCopyInfo(interaction) {
   const recordId = interaction.customId.slice('subseller_copy:'.length);
   const record = data.subSellerOrders && data.subSellerOrders[recordId];
@@ -1144,6 +1498,10 @@ async function completeSubSellerCard(
     record.note = record.note ? `${record.note} | Delivery: ${deliveryNote}` : `Delivery: ${deliveryNote}`;
   }
   saveData();
+
+  if (!Array.isArray(record.splits) || record.splits.length === 0) {
+    recordPayoutForDispatch(record, interaction.user, null);
+  }
 
   const updatedEmbed = buildSubSellerEmbed(record);
   const updatedRow = buildSubSellerButtons(record);
@@ -1320,6 +1678,7 @@ async function handleSentButton(interaction) {
       activeSplit.status = 'sent';
       activeSplit.sentAt = Date.now();
       saveData();
+      recordPayoutForDispatch(record, interaction.user, activeSplit);
       const prog = getSplitProgress(record);
       if (prog.remainingToDeliver > 0 || multiSplitRemaining > 0) {
         const msg = await interaction.channel.messages.fetch(record.messageId).catch(() => null);
@@ -1494,6 +1853,7 @@ async function handleSentModal(interaction) {
     activeSplit.sentAt = Date.now();
     if (deliveryNote) activeSplit.deliveryNote = deliveryNote;
     saveData();
+    recordPayoutForDispatch(record, interaction.user, activeSplit);
 
     const prog = getSplitProgress(record);
     if (prog.remainingToDeliver > 0 || multiSplitRemaining > 0) {
@@ -1795,6 +2155,14 @@ async function handle(interaction) {
     }
     if (interaction.commandName === 'subduty') {
       await runSubDutyCommand(interaction);
+      return true;
+    }
+    if (interaction.commandName === 'mypayout') {
+      await runMyPayoutCommand(interaction);
+      return true;
+    }
+    if (interaction.commandName === 'payouts') {
+      await runPayoutsCommand(interaction);
       return true;
     }
   }

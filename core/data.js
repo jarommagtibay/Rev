@@ -50,6 +50,13 @@ function loadData() {
       subSellerOrders: d.subSellerOrders && typeof d.subSellerOrders === 'object' ? d.subSellerOrders : {},
       subSellerBalances: d.subSellerBalances && typeof d.subSellerBalances === 'object' ? d.subSellerBalances : {},
       subSellerStatus: d.subSellerStatus && typeof d.subSellerStatus === 'object' ? d.subSellerStatus : {},
+      subSellerRates: d.subSellerRates && typeof d.subSellerRates === 'object' ? d.subSellerRates : {},
+      subSellerDefaultRate:
+        typeof d.subSellerDefaultRate === 'number' && !isNaN(d.subSellerDefaultRate) && d.subSellerDefaultRate > 0
+          ? d.subSellerDefaultRate
+          : null,
+      subSellerPayouts: Array.isArray(d.subSellerPayouts) ? d.subSellerPayouts : [],
+      subSellerSettlements: Array.isArray(d.subSellerSettlements) ? d.subSellerSettlements : [],
       subSellerRosterMessageId: d.subSellerRosterMessageId || null,
       subSellerPoolStock:
         typeof d.subSellerPoolStock === 'number' && !isNaN(d.subSellerPoolStock)
@@ -109,6 +116,10 @@ function loadData() {
       subSellerOrders: {},
       subSellerBalances: {},
       subSellerStatus: {},
+      subSellerRates: {},
+      subSellerDefaultRate: null,
+      subSellerPayouts: [],
+      subSellerSettlements: [],
       subSellerRosterMessageId: null,
       subSellerPoolStock: 0,
       concierge: {},
@@ -527,37 +538,7 @@ function setSubSellerBalance(userId, username, stock) {
     stock: cleanStock,
     updatedAt: Date.now(),
   };
-  const total = function getSubSellerStatus(userId) {
-  const s = userId && data.subSellerStatus && data.subSellerStatus[userId];
-  const valid = s && ['ready', 'busy', 'offline'].includes(s.status) ? s.status : 'ready';
-  return {
-    userId,
-    username: (s && s.username) || '',
-    status: valid,
-    note: (s && s.note) || '',
-    updatedAt: (s && s.updatedAt) || 0,
-  };
-}
-
-function setSubSellerStatus(userId, username, status = 'ready', note = '') {
-  if (!userId) return null;
-  if (!data.subSellerStatus || typeof data.subSellerStatus !== 'object') {
-    data.subSellerStatus = {};
-  }
-  const cleanStatus = ['ready', 'busy', 'offline'].includes(status) ? status : 'ready';
-  const prev = data.subSellerStatus[userId];
-  data.subSellerStatus[userId] = {
-    userId,
-    username: username || (prev && prev.username) || 'SubSeller',
-    status: cleanStatus,
-    note: String(note || '').trim().slice(0, 120),
-    updatedAt: Date.now(),
-  };
-  saveData();
-  return data.subSellerStatus[userId];
-}
-
-recomputeSubSellerStock();
+  const total = recomputeSubSellerStock();
   saveData();
   return { balance: data.subSellerBalances[userId], total };
 }
@@ -581,37 +562,7 @@ function setSubSellerPoolStock(totalOrPoolAmount) {
     );
     data.subSellerPoolStock = Math.max(0, clean - balancesSum);
   }
-  const total = function getSubSellerStatus(userId) {
-  const s = userId && data.subSellerStatus && data.subSellerStatus[userId];
-  const valid = s && ['ready', 'busy', 'offline'].includes(s.status) ? s.status : 'ready';
-  return {
-    userId,
-    username: (s && s.username) || '',
-    status: valid,
-    note: (s && s.note) || '',
-    updatedAt: (s && s.updatedAt) || 0,
-  };
-}
-
-function setSubSellerStatus(userId, username, status = 'ready', note = '') {
-  if (!userId) return null;
-  if (!data.subSellerStatus || typeof data.subSellerStatus !== 'object') {
-    data.subSellerStatus = {};
-  }
-  const cleanStatus = ['ready', 'busy', 'offline'].includes(status) ? status : 'ready';
-  const prev = data.subSellerStatus[userId];
-  data.subSellerStatus[userId] = {
-    userId,
-    username: username || (prev && prev.username) || 'SubSeller',
-    status: cleanStatus,
-    note: String(note || '').trim().slice(0, 120),
-    updatedAt: Date.now(),
-  };
-  saveData();
-  return data.subSellerStatus[userId];
-}
-
-recomputeSubSellerStock();
+  const total = recomputeSubSellerStock();
   saveData();
   return total;
 }
@@ -650,37 +601,7 @@ function deductSubSellerStock(amount, subSellerId = null) {
     }
   }
 
-  function getSubSellerStatus(userId) {
-  const s = userId && data.subSellerStatus && data.subSellerStatus[userId];
-  const valid = s && ['ready', 'busy', 'offline'].includes(s.status) ? s.status : 'ready';
-  return {
-    userId,
-    username: (s && s.username) || '',
-    status: valid,
-    note: (s && s.note) || '',
-    updatedAt: (s && s.updatedAt) || 0,
-  };
-}
-
-function setSubSellerStatus(userId, username, status = 'ready', note = '') {
-  if (!userId) return null;
-  if (!data.subSellerStatus || typeof data.subSellerStatus !== 'object') {
-    data.subSellerStatus = {};
-  }
-  const cleanStatus = ['ready', 'busy', 'offline'].includes(status) ? status : 'ready';
-  const prev = data.subSellerStatus[userId];
-  data.subSellerStatus[userId] = {
-    userId,
-    username: username || (prev && prev.username) || 'SubSeller',
-    status: cleanStatus,
-    note: String(note || '').trim().slice(0, 120),
-    updatedAt: Date.now(),
-  };
-  saveData();
-  return data.subSellerStatus[userId];
-}
-
-recomputeSubSellerStock();
+  recomputeSubSellerStock();
   saveData();
   return true;
 }
@@ -817,6 +738,251 @@ function setSubSellerStatus(userId, username, status = 'ready', note = '') {
   return data.subSellerStatus[userId];
 }
 
+function getSubSellerRate(userId) {
+  const r = userId && data.subSellerRates && data.subSellerRates[userId];
+  if (r && typeof r.ratePer100 === 'number' && r.ratePer100 > 0) {
+    return { ratePer100: r.ratePer100, isDefault: false, updatedAt: r.updatedAt || 0 };
+  }
+  if (typeof data.subSellerDefaultRate === 'number' && data.subSellerDefaultRate > 0) {
+    return { ratePer100: data.subSellerDefaultRate, isDefault: true, updatedAt: 0 };
+  }
+  return { ratePer100: null, isDefault: false, updatedAt: 0 };
+}
+
+function recalculateMissingRatePayouts(targetSellerId = null) {
+  if (!Array.isArray(data.subSellerPayouts)) return 0;
+  let updated = 0;
+  for (const p of data.subSellerPayouts) {
+    if (!p || p.settled || !p.rateMissing) continue;
+    if (targetSellerId && p.sellerId !== targetSellerId) continue;
+    const rateInfo = getSubSellerRate(p.sellerId);
+    if (rateInfo.ratePer100 != null && p.robuxAmount > 0) {
+      p.rateUsed = rateInfo.ratePer100;
+      p.payoutAmount = Math.round(((p.robuxAmount * rateInfo.ratePer100) / 100) * 100) / 100;
+      p.profitAmount = Math.round(((Number(p.customerPrice) || 0) - p.payoutAmount) * 100) / 100;
+      p.rateMissing = false;
+      updated += 1;
+    }
+  }
+  return updated;
+}
+
+function setSubSellerRate(userId, username, ratePer100) {
+  if (!userId) return null;
+  if (!data.subSellerRates || typeof data.subSellerRates !== 'object') {
+    data.subSellerRates = {};
+  }
+  const clean = Number(ratePer100);
+  if (!Number.isFinite(clean) || clean <= 0) {
+    delete data.subSellerRates[userId];
+    saveData();
+    return null;
+  }
+  const rounded = Math.round(clean * 100) / 100;
+  data.subSellerRates[userId] = {
+    userId,
+    username: username || 'SubSeller',
+    ratePer100: rounded,
+    updatedAt: Date.now(),
+  };
+  recalculateMissingRatePayouts(userId);
+  saveData();
+  return data.subSellerRates[userId];
+}
+
+function setDefaultSubSellerRate(ratePer100) {
+  const clean = Number(ratePer100);
+  if (!Number.isFinite(clean) || clean <= 0) {
+    data.subSellerDefaultRate = null;
+  } else {
+    data.subSellerDefaultRate = Math.round(clean * 100) / 100;
+    recalculateMissingRatePayouts(null);
+  }
+  saveData();
+  return data.subSellerDefaultRate;
+}
+
+function recordSubSellerPayout({
+  sellerId,
+  sellerName,
+  orderId,
+  recordId,
+  payoutKey = null,
+  robuxAmount = 0,
+  customerPrice = 0,
+  manualPayout = null,
+  useShopStock = false,
+} = {}) {
+  if (!sellerId) return null;
+  if (useShopStock && typeof manualPayout !== 'number') return null;
+
+  if (!Array.isArray(data.subSellerPayouts)) data.subSellerPayouts = [];
+
+  const dedupeKey = payoutKey || `${recordId || orderId}:${sellerId}`;
+  const existing = data.subSellerPayouts.find((p) => p && p.dedupeKey === dedupeKey);
+  if (existing) return existing;
+
+  const cleanRobux = Math.max(0, Math.floor(Number(robuxAmount) || 0));
+  const cleanPrice = Math.max(0, Math.round((Number(customerPrice) || 0) * 100) / 100);
+  const rateInfo = getSubSellerRate(sellerId);
+
+  let payoutAmount = null;
+  let rateUsed = null;
+  let rateMissing = false;
+
+  if (typeof manualPayout === 'number' && !isNaN(manualPayout) && manualPayout >= 0) {
+    payoutAmount = Math.round(manualPayout * 100) / 100;
+  } else if (rateInfo.ratePer100 != null && cleanRobux > 0) {
+    rateUsed = rateInfo.ratePer100;
+    payoutAmount = Math.round(((cleanRobux * rateUsed) / 100) * 100) / 100;
+  } else {
+    payoutAmount = 0;
+    rateMissing = true;
+  }
+
+  const profitAmount = Math.round((cleanPrice - payoutAmount) * 100) / 100;
+
+  const entry = {
+    id: `pay_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    dedupeKey,
+    sellerId,
+    sellerName: sellerName || 'SubSeller',
+    orderId: String(orderId || 'REV-XXXX').replace(/[`#]/g, ''),
+    recordId: recordId || null,
+    robuxAmount: cleanRobux,
+    customerPrice: cleanPrice,
+    payoutAmount,
+    profitAmount,
+    rateUsed,
+    rateMissing,
+    settled: false,
+    settledAt: null,
+    settledById: null,
+    settledByName: null,
+    settlementNote: '',
+    createdAt: Date.now(),
+  };
+
+  data.subSellerPayouts.push(entry);
+  if (data.subSellerPayouts.length > 5000) {
+    const unsettled = data.subSellerPayouts.filter((p) => p && !p.settled);
+    const settled = data.subSellerPayouts.filter((p) => p && p.settled).slice(-3500);
+    data.subSellerPayouts = [...settled, ...unsettled];
+  }
+  saveData();
+  return entry;
+}
+
+function getSubSellerLedger(sellerId = null) {
+  const list = Array.isArray(data.subSellerPayouts) ? data.subSellerPayouts : [];
+  const filtered = sellerId ? list.filter((p) => p && p.sellerId === sellerId) : list;
+
+  const bySeller = {};
+  const ensure = (uid, uname) => {
+    if (!bySeller[uid]) {
+      const rateInfo = getSubSellerRate(uid);
+      bySeller[uid] = {
+        sellerId: uid,
+        sellerName: uname || 'SubSeller',
+        ratePer100: rateInfo.ratePer100,
+        rateIsDefault: rateInfo.isDefault,
+        pendingPayout: 0,
+        pendingOrders: 0,
+        pendingRobux: 0,
+        pendingRevenue: 0,
+        pendingProfit: 0,
+        settledPayout: 0,
+        settledOrders: 0,
+        settledRobux: 0,
+        totalProfit: 0,
+        rateMissingCount: 0,
+        unsettledEntries: [],
+        allEntries: [],
+      };
+    }
+    return bySeller[uid];
+  };
+
+  for (const p of filtered) {
+    if (!p || !p.sellerId) continue;
+    const row = ensure(p.sellerId, p.sellerName);
+    if (p.sellerName) row.sellerName = p.sellerName;
+    row.allEntries.push(p);
+    row.totalProfit = Math.round((row.totalProfit + (Number(p.profitAmount) || 0)) * 100) / 100;
+
+    if (p.settled) {
+      row.settledPayout = Math.round((row.settledPayout + (Number(p.payoutAmount) || 0)) * 100) / 100;
+      row.settledOrders += 1;
+      row.settledRobux += Number(p.robuxAmount) || 0;
+    } else {
+      row.pendingPayout = Math.round((row.pendingPayout + (Number(p.payoutAmount) || 0)) * 100) / 100;
+      row.pendingOrders += 1;
+      row.pendingRobux += Number(p.robuxAmount) || 0;
+      row.pendingRevenue = Math.round((row.pendingRevenue + (Number(p.customerPrice) || 0)) * 100) / 100;
+      row.pendingProfit = Math.round((row.pendingProfit + (Number(p.profitAmount) || 0)) * 100) / 100;
+      if (p.rateMissing) row.rateMissingCount += 1;
+      row.unsettledEntries.push(p);
+    }
+  }
+
+  if (sellerId && !bySeller[sellerId]) {
+    ensure(sellerId, null);
+  }
+
+  return Object.values(bySeller).sort((a, b) => b.pendingPayout - a.pendingPayout || b.settledPayout - a.settledPayout);
+}
+
+function settleSubSellerPayouts(sellerId, settledByUser, { note = '', proofUrl = null } = {}) {
+  const list = Array.isArray(data.subSellerPayouts) ? data.subSellerPayouts : [];
+  const unsettled = list.filter((p) => p && p.sellerId === sellerId && !p.settled);
+  if (unsettled.length === 0) return null;
+
+  const now = Date.now();
+  let totalPaid = 0;
+  let robuxTotal = 0;
+  let sellerName = 'SubSeller';
+
+  for (const p of unsettled) {
+    if (p.sellerName) sellerName = p.sellerName;
+    totalPaid += Number(p.payoutAmount) || 0;
+    robuxTotal += Number(p.robuxAmount) || 0;
+    p.settled = true;
+    p.settledAt = now;
+    p.settledById = settledByUser ? settledByUser.id : null;
+    p.settledByName = settledByUser ? settledByUser.username : 'Staff';
+    p.settlementNote = String(note || '').trim().slice(0, 200);
+  }
+
+  totalPaid = Math.round(totalPaid * 100) / 100;
+
+  if (!Array.isArray(data.subSellerSettlements)) data.subSellerSettlements = [];
+  const settlement = {
+    id: `set_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    sellerId,
+    sellerName,
+    totalPaid,
+    robuxTotal,
+    orderCount: unsettled.length,
+    note: String(note || '').trim().slice(0, 200),
+    proofUrl: proofUrl || null,
+    settledById: settledByUser ? settledByUser.id : null,
+    settledByName: settledByUser ? settledByUser.username : 'Staff',
+    settledAt: now,
+  };
+  data.subSellerSettlements.push(settlement);
+  if (data.subSellerSettlements.length > 1000) {
+    data.subSellerSettlements = data.subSellerSettlements.slice(-1000);
+  }
+  saveData();
+
+  return {
+    totalPaid,
+    robuxTotal,
+    orderCount: unsettled.length,
+    settlement,
+  };
+}
+
 recomputeSubSellerStock();
 
 module.exports = {
@@ -860,4 +1026,10 @@ module.exports = {
   getBuyerStats,
   getSubSellerStatus,
   setSubSellerStatus,
+  getSubSellerRate,
+  setSubSellerRate,
+  setDefaultSubSellerRate,
+  recordSubSellerPayout,
+  getSubSellerLedger,
+  settleSubSellerPayouts,
 };
