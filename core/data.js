@@ -49,6 +49,7 @@ function loadData() {
       savedAccounts: d.savedAccounts && typeof d.savedAccounts === 'object' ? d.savedAccounts : {},
       subSellerOrders: d.subSellerOrders && typeof d.subSellerOrders === 'object' ? d.subSellerOrders : {},
       subSellerBalances: d.subSellerBalances && typeof d.subSellerBalances === 'object' ? d.subSellerBalances : {},
+      subSellerStatus: d.subSellerStatus && typeof d.subSellerStatus === 'object' ? d.subSellerStatus : {},
       subSellerRosterMessageId: d.subSellerRosterMessageId || null,
       subSellerPoolStock:
         typeof d.subSellerPoolStock === 'number' && !isNaN(d.subSellerPoolStock)
@@ -107,6 +108,7 @@ function loadData() {
       savedAccounts: {},
       subSellerOrders: {},
       subSellerBalances: {},
+      subSellerStatus: {},
       subSellerRosterMessageId: null,
       subSellerPoolStock: 0,
       concierge: {},
@@ -525,7 +527,37 @@ function setSubSellerBalance(userId, username, stock) {
     stock: cleanStock,
     updatedAt: Date.now(),
   };
-  const total = recomputeSubSellerStock();
+  const total = function getSubSellerStatus(userId) {
+  const s = userId && data.subSellerStatus && data.subSellerStatus[userId];
+  const valid = s && ['ready', 'busy', 'offline'].includes(s.status) ? s.status : 'ready';
+  return {
+    userId,
+    username: (s && s.username) || '',
+    status: valid,
+    note: (s && s.note) || '',
+    updatedAt: (s && s.updatedAt) || 0,
+  };
+}
+
+function setSubSellerStatus(userId, username, status = 'ready', note = '') {
+  if (!userId) return null;
+  if (!data.subSellerStatus || typeof data.subSellerStatus !== 'object') {
+    data.subSellerStatus = {};
+  }
+  const cleanStatus = ['ready', 'busy', 'offline'].includes(status) ? status : 'ready';
+  const prev = data.subSellerStatus[userId];
+  data.subSellerStatus[userId] = {
+    userId,
+    username: username || (prev && prev.username) || 'SubSeller',
+    status: cleanStatus,
+    note: String(note || '').trim().slice(0, 120),
+    updatedAt: Date.now(),
+  };
+  saveData();
+  return data.subSellerStatus[userId];
+}
+
+recomputeSubSellerStock();
   saveData();
   return { balance: data.subSellerBalances[userId], total };
 }
@@ -549,7 +581,37 @@ function setSubSellerPoolStock(totalOrPoolAmount) {
     );
     data.subSellerPoolStock = Math.max(0, clean - balancesSum);
   }
-  const total = recomputeSubSellerStock();
+  const total = function getSubSellerStatus(userId) {
+  const s = userId && data.subSellerStatus && data.subSellerStatus[userId];
+  const valid = s && ['ready', 'busy', 'offline'].includes(s.status) ? s.status : 'ready';
+  return {
+    userId,
+    username: (s && s.username) || '',
+    status: valid,
+    note: (s && s.note) || '',
+    updatedAt: (s && s.updatedAt) || 0,
+  };
+}
+
+function setSubSellerStatus(userId, username, status = 'ready', note = '') {
+  if (!userId) return null;
+  if (!data.subSellerStatus || typeof data.subSellerStatus !== 'object') {
+    data.subSellerStatus = {};
+  }
+  const cleanStatus = ['ready', 'busy', 'offline'].includes(status) ? status : 'ready';
+  const prev = data.subSellerStatus[userId];
+  data.subSellerStatus[userId] = {
+    userId,
+    username: username || (prev && prev.username) || 'SubSeller',
+    status: cleanStatus,
+    note: String(note || '').trim().slice(0, 120),
+    updatedAt: Date.now(),
+  };
+  saveData();
+  return data.subSellerStatus[userId];
+}
+
+recomputeSubSellerStock();
   saveData();
   return total;
 }
@@ -588,7 +650,37 @@ function deductSubSellerStock(amount, subSellerId = null) {
     }
   }
 
-  recomputeSubSellerStock();
+  function getSubSellerStatus(userId) {
+  const s = userId && data.subSellerStatus && data.subSellerStatus[userId];
+  const valid = s && ['ready', 'busy', 'offline'].includes(s.status) ? s.status : 'ready';
+  return {
+    userId,
+    username: (s && s.username) || '',
+    status: valid,
+    note: (s && s.note) || '',
+    updatedAt: (s && s.updatedAt) || 0,
+  };
+}
+
+function setSubSellerStatus(userId, username, status = 'ready', note = '') {
+  if (!userId) return null;
+  if (!data.subSellerStatus || typeof data.subSellerStatus !== 'object') {
+    data.subSellerStatus = {};
+  }
+  const cleanStatus = ['ready', 'busy', 'offline'].includes(status) ? status : 'ready';
+  const prev = data.subSellerStatus[userId];
+  data.subSellerStatus[userId] = {
+    userId,
+    username: username || (prev && prev.username) || 'SubSeller',
+    status: cleanStatus,
+    note: String(note || '').trim().slice(0, 120),
+    updatedAt: Date.now(),
+  };
+  saveData();
+  return data.subSellerStatus[userId];
+}
+
+recomputeSubSellerStock();
   saveData();
   return true;
 }
@@ -695,6 +787,36 @@ function getBuyerStats(userId) {
   };
 }
 
+function getSubSellerStatus(userId) {
+  const s = userId && data.subSellerStatus && data.subSellerStatus[userId];
+  const valid = s && ['ready', 'busy', 'offline'].includes(s.status) ? s.status : 'ready';
+  return {
+    userId,
+    username: (s && s.username) || '',
+    status: valid,
+    note: (s && s.note) || '',
+    updatedAt: (s && s.updatedAt) || 0,
+  };
+}
+
+function setSubSellerStatus(userId, username, status = 'ready', note = '') {
+  if (!userId) return null;
+  if (!data.subSellerStatus || typeof data.subSellerStatus !== 'object') {
+    data.subSellerStatus = {};
+  }
+  const cleanStatus = ['ready', 'busy', 'offline'].includes(status) ? status : 'ready';
+  const prev = data.subSellerStatus[userId];
+  data.subSellerStatus[userId] = {
+    userId,
+    username: username || (prev && prev.username) || 'SubSeller',
+    status: cleanStatus,
+    note: String(note || '').trim().slice(0, 120),
+    updatedAt: Date.now(),
+  };
+  saveData();
+  return data.subSellerStatus[userId];
+}
+
 recomputeSubSellerStock();
 
 module.exports = {
@@ -736,4 +858,6 @@ module.exports = {
   updateConciergeConfig,
   getBuyerRank,
   getBuyerStats,
+  getSubSellerStatus,
+  setSubSellerStatus,
 };

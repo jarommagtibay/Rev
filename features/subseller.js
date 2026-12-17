@@ -25,6 +25,9 @@ const {
   orderPriceText,
   getSubSellerBalances,
   setSubSellerBalance,
+  getSubSellerStatus,
+  setSubSellerStatus,
+  deductSubSellerStock,
 } = require('../core/data');
 const { EPHEMERAL, isStaff, orderLabel } = require('../core/helpers');
 const { refreshQueue, availableSubSellerStock, reservedSubSellerStock } = require('../core/queue');
@@ -140,7 +143,49 @@ const commands = [
         .setName('roster')
         .setDescription('Staff only: post or refresh the live Sub-Seller Stock Roster in #sub-seller-channel')
     ),
+  new SlashCommandBuilder()
+    .setName('subduty')
+    .setDescription('Sub-sellers & staff: set your availability status for order pings')
+    .addSubcommand((sub) =>
+      sub
+        .setName('ready')
+        .setDescription('Mark yourself Ready (prioritized for dispatch pings)')
+        .addStringOption((o) =>
+          o.setName('note').setDescription('Optional note (e.g. Fast online now)').setRequired(false).setMaxLength(100)
+        )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('busy')
+        .setDescription('Mark yourself Busy / Slow (only pinged if no Ready seller can cover)')
+        .addStringOption((o) =>
+          o.setName('note').setDescription('Optional note (e.g. Slow replies, in class)').setRequired(false).setMaxLength(100)
+        )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('offline')
+        .setDescription('Mark yourself Offline (excluded from targeted dispatch pings)')
+        .addStringOption((o) =>
+          o.setName('note').setDescription('Optional note (e.g. Sleeping, back tomorrow)').setRequired(false).setMaxLength(100)
+        )
+    )
+    .addSubcommand((sub) =>
+      sub.setName('view').setDescription('View availability status of all sub-sellers')
+    ),
 ];
+
+const STATUS_META = {
+  ready: { emoji: '🟢', label: 'Ready' },
+  busy: { emoji: '🟡', label: 'Busy' },
+  offline: { emoji: '🌙', label: 'Offline' },
+};
+
+function statusBadge(userId) {
+  const st = getSubSellerStatus(userId);
+  const meta = STATUS_META[st.status] || STATUS_META.ready;
+  return { ...meta, status: st.status, note: st.note };
+}
 
 function getEligibleSubSellers(requiredAmount) {
   const amt = Math.max(0, Math.floor(Number(requiredAmount) || 0));
@@ -150,10 +195,29 @@ function getEligibleSubSellers(requiredAmount) {
   for (const b of balances) {
     const stk = Math.max(0, Number(b.stock) || 0);
     if (stk <= 0) continue;
-    if (amt > 0 && stk >= amt) canCover.push(b);
-    else partial.push(b);
+    const st = getSubSellerStatus(b.userId);
+    const enriched = { ...b, availability: st.status, statusNote: st.note };
+    if (amt > 0 && stk >= amt) canCover.push(enriched);
+    else partial.push(enriched);
   }
-  return { canCover, partial };
+  const rankOrder = { ready: 0, busy: 1, offline: 2 };
+  const sorter = (a, b) =>
+    (rankOrder[a.availability] ?? 0) - (rankOrder[b.availability] ?? 0) ||
+    (Number(b.stock) || 0) - (Number(a.stock) || 0);
+  canCover.sort(sorter);
+  partial.sort(sorter);
+
+  const readyCover = canCover.filter((b) => b.availability === 'ready');
+  const busyCover = canCover.filter((b) => b.availability === 'busy');
+  const onlinePartial = partial.filter((b) => b.availability !== 'offline');
+
+  return {
+    canCover,
+    partial,
+    readyCover,
+    busyCover,
+    onlinePartial,
+  };
 }
 
 function buildSubSellerRosterPayload() {
@@ -166,15 +230,19 @@ function buildSubSellerRosterPayload() {
   const activeLines = balances
     .filter((b) => (Number(b.stock) || 0) > 0)
     .map((b) => {
+      const badge = statusBadge(b.userId);
       const updated = b.updatedAt ? ` *(<t:${Math.floor(b.updatedAt / 1000)}:R>)*` : '';
-      return `🟢 <@${b.userId}> — **${Number(b.stock).toLocaleString()} R$**${updated}`;
+      const noteText = badge.note ? ` — *"${badge.note}"*` : '';
+      return `${badge.emoji} <@${b.userId}> \`${badge.label}\` — **${Number(b.stock).toLocaleString()} R$**${noteText}${updated}`;
     });
 
   const emptySellers = balances.filter((b) => (Number(b.stock) || 0) <= 0);
   if (emptySellers.length > 0) {
     activeLines.push(
-      `⚫ **Out of Stock:** ${emptySellers.slice(0, 10).map((b) => `<@${b.userId}>`).join(', ')}` +
-        (emptySellers.length > 10 ? ` *+${emptySellers.length - 10} more*` : '')
+      `⚫ **Out of Stock:** ${emptySellers
+        .slice(0, 10)
+        .map((b) => `${statusBadge(b.userId).emoji} <@${b.userId}>`)
+        .join(', ')}` + (emptySellers.length > 10 ? ` *+${emptySellers.length - 10} more*` : '')
     );
   }
 
@@ -209,7 +277,7 @@ function buildSubSellerRosterPayload() {
         inline: true,
       }
     )
-    .setFooter({ text: 'Private to #sub-seller-channel • Auto-updates on /mystock & deliveries' })
+    .setFooter({ text: 'Private to #sub-seller-channel • Use /subduty or buttons below' })
     .setTimestamp();
 
   const row = new ActionRowBuilder().addComponents(
@@ -217,6 +285,10 @@ function buildSubSellerRosterPayload() {
       .setCustomId('subseller_roster_mystock')
       .setLabel('Update My Stock')
       .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId('subseller_roster_duty')
+      .setLabel('Toggle Status (🟢/🟡/🌙)')
+      .setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
       .setCustomId('subseller_roster_refresh')
       .setLabel('Refresh')
@@ -393,36 +465,70 @@ async function resolveTicketDetails(channel) {
   };
 }
 
+function getSplitProgress(record) {
+  const splits = Array.isArray(record?.splits) ? record.splits : [];
+  const total = Math.max(0, Number(record?.amount) || 0);
+  const claimedOrSent = splits.reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
+  const sentTotal = splits
+    .filter((s) => s.status === 'sent')
+    .reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
+  const unclaimed = Math.max(0, total - claimedOrSent);
+  const remainingToDeliver = Math.max(0, total - sentTotal);
+  return { splits, total, claimedOrSent, sentTotal, unclaimed, remainingToDeliver };
+}
+
 function buildSubSellerEmbed(record) {
   const isDelivered = record.status === 'delivered';
-  const isClaimed = !isDelivered && Boolean(record.claimedById);
+  const splits = Array.isArray(record.splits) ? record.splits : [];
+  const hasSplits = splits.length > 0;
+  const isClaimed = !isDelivered && (Boolean(record.claimedById) || hasSplits);
   const payoutText =
     typeof record.payout === 'number'
       ? formatPeso(record.payout)
       : record.priceText || formatPeso(record.priceValue || 0);
 
+  const splitProg = getSplitProgress(record);
   const statusText = isDelivered
-    ? `Sent by <@${record.deliveredById}>`
+    ? hasSplits
+      ? `Completed across ${splits.length} split deliveries`
+      : `Sent by <@${record.deliveredById}>`
+    : hasSplits
+    ? `Split In Progress (${splitProg.sentTotal.toLocaleString()} / ${splitProg.total.toLocaleString()} R$ sent • ${splitProg.unclaimed.toLocaleString()} R$ unclaimed)`
     : isClaimed
     ? `Claimed by <@${record.claimedById}> — In Progress`
     : 'Pending Delivery';
 
   let stockMatchLine = null;
   if (!isDelivered && !record.useShopStock && record.amount > 0) {
-    const { canCover, partial } = getEligibleSubSellers(record.amount);
-    if (canCover.length > 0) {
-      const list = canCover
-        .slice(0, 6)
-        .map((b) => `<@${b.userId}> (${Number(b.stock).toLocaleString()} R$)`)
-        .join(', ');
-      stockMatchLine = `• **Have Enough Stock:** 🟢 ${list}${canCover.length > 6 ? ` *+${canCover.length - 6} more*` : ''}`;
-    } else if (partial.length > 0) {
-      const list = partial
-        .slice(0, 5)
-        .map((b) => `<@${b.userId}> (${Number(b.stock).toLocaleString()} R$)`)
-        .join(', ');
-      stockMatchLine = `• **Stock Match:** 🟡 No single seller has ${record.amount.toLocaleString()} R$ (Split: ${list})`;
+    const targetNeeded = hasSplits ? splitProg.unclaimed : record.amount;
+    if (targetNeeded > 0) {
+      const { canCover, partial } = getEligibleSubSellers(targetNeeded);
+      if (canCover.length > 0) {
+        const list = canCover
+          .slice(0, 6)
+          .map((b) => `${(STATUS_META[b.availability] || STATUS_META.ready).emoji} <@${b.userId}> (${Number(b.stock).toLocaleString()} R$)`)
+          .join(', ');
+        stockMatchLine = `• **Have Enough Stock:** ${list}${canCover.length > 6 ? ` *+${canCover.length - 6} more*` : ''}`;
+      } else if (partial.length > 0) {
+        const list = partial
+          .slice(0, 5)
+          .map((b) => `${(STATUS_META[b.availability] || STATUS_META.ready).emoji} <@${b.userId}> (${Number(b.stock).toLocaleString()} R$)`)
+          .join(', ');
+        stockMatchLine = `• **Stock Match:** 🟡 No single seller has ${targetNeeded.toLocaleString()} R$ (Use **Claim Partial**: ${list})`;
+      }
     }
+  }
+
+  let splitLines = null;
+  if (hasSplits) {
+    const itemLines = splits.map((s) => {
+      const badge = s.status === 'sent' ? '✅ Sent' : '⏳ Claimed';
+      return `  ${badge} — <@${s.userId}>: **${Number(s.amount).toLocaleString()} R$**`;
+    });
+    if (!isDelivered && splitProg.unclaimed > 0) {
+      itemLines.push(`  ⚪ Unclaimed: **${splitProg.unclaimed.toLocaleString()} R$**`);
+    }
+    splitLines = `• **Split Claims (${splitProg.claimedOrSent.toLocaleString()} / ${splitProg.total.toLocaleString()} R$):**\n${itemLines.join('\n')}`;
   }
 
   const lines = [
@@ -437,7 +543,8 @@ function buildSubSellerEmbed(record) {
     typeof record.payout === 'number' ? `• **Sub-Seller Payout:** **${payoutText}**` : null,
     record.subSellerId ? `• **Assigned Sub-Seller:** <@${record.subSellerId}>` : null,
     stockMatchLine,
-    isClaimed ? `• **Claimed By:** <@${record.claimedById}>` : null,
+    !hasSplits && isClaimed ? `• **Claimed By:** <@${record.claimedById}>` : null,
+    splitLines,
     `• **Stock Source:** ${record.useShopStock ? 'Shop Stock' : 'Sub-Seller Stock (Shop stock not deducted)'}`,
     record.note ? `• **Note:** ${record.note}` : null,
     `• **Forwarded by:** <@${record.forwardedById}>`,
@@ -447,6 +554,8 @@ function buildSubSellerEmbed(record) {
   const embedColor = isDelivered ? 0x00c853 : isClaimed ? 0xff9900 : COLOR;
   const embedTitle = isDelivered
     ? `Sub-Seller Order Sent (#${record.orderId})`
+    : hasSplits
+    ? `Sub-Seller Split Order (#${record.orderId})`
     : isClaimed
     ? `Sub-Seller Order Claimed (#${record.orderId})`
     : `Sub-Seller Order (#${record.orderId})`;
@@ -477,9 +586,13 @@ function buildSubSellerButtons(recordOrId, delivered = false) {
   const isObj = recordOrId && typeof recordOrId === 'object';
   const recordId = isObj ? recordOrId.id : recordOrId;
   const isDelivered = isObj ? recordOrId.status === 'delivered' : Boolean(delivered);
+  const splits = isObj && Array.isArray(recordOrId.splits) ? recordOrId.splits : [];
+  const hasSplits = splits.length > 0;
   const isClaimed = isObj ? !isDelivered && Boolean(recordOrId.claimedById) : false;
+  const canSplitClaim = isObj ? !isDelivered && !recordOrId.claimedById && Number(recordOrId.amount) > 1 && !recordOrId.useShopStock : false;
+  const splitProg = isObj ? getSplitProgress(recordOrId) : { unclaimed: 0 };
 
-  return new ActionRowBuilder().addComponents(
+  const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId(`subseller_copy:${recordId}`)
       .setLabel('Copy Info')
@@ -487,14 +600,29 @@ function buildSubSellerButtons(recordOrId, delivered = false) {
     new ButtonBuilder()
       .setCustomId(`subseller_claim:${recordId}`)
       .setLabel(isClaimed ? 'Unclaim' : 'Claim')
-      .setStyle(isClaimed ? ButtonStyle.Secondary : ButtonStyle.Secondary)
-      .setDisabled(isDelivered),
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(isDelivered || hasSplits)
+  );
+
+  if (canSplitClaim) {
+    row.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`subseller_split:${recordId}`)
+        .setLabel(hasSplits && splitProg.unclaimed === 0 ? 'My Split' : 'Claim Partial')
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(isDelivered)
+    );
+  }
+
+  row.addComponents(
     new ButtonBuilder()
       .setCustomId(`subseller_sent:${recordId}`)
-      .setLabel('Sent')
+      .setLabel(hasSplits ? 'Send My Split' : 'Sent')
       .setStyle(ButtonStyle.Success)
       .setDisabled(isDelivered)
   );
+
+  return row;
 }
 
 function isAuthorizedSubSeller(member, userId, record) {
@@ -639,15 +767,27 @@ async function forwardTicketToSubSeller(channel, forwardedByUser, opts = {}) {
   const embed = buildSubSellerEmbed(record);
   const row = buildSubSellerButtons(record);
 
-  const eligibleUsers =
-    !sellerUser && !useShopStock && amount > 0
-      ? getEligibleSubSellers(amount).canCover.map((b) => b.userId)
-      : [];
+  const matchInfo = !sellerUser && !useShopStock && amount > 0 ? getEligibleSubSellers(amount) : null;
+  let eligibleUsers = [];
+  if (matchInfo) {
+    if (matchInfo.readyCover.length > 0) {
+      eligibleUsers = matchInfo.readyCover.map((b) => b.userId);
+    } else if (matchInfo.busyCover.length > 0) {
+      eligibleUsers = matchInfo.busyCover.map((b) => b.userId);
+    } else if (matchInfo.canCover.length === 0 && matchInfo.onlinePartial.length > 0) {
+      eligibleUsers = matchInfo.onlinePartial.map((b) => b.userId);
+    }
+  }
+
+  const isPartialPing =
+    matchInfo && matchInfo.canCover.length === 0 && matchInfo.onlinePartial.length > 0 && eligibleUsers.length > 0;
 
   const pingContent = sellerUser
     ? `${sellerUser} — New order ready for fulfillment:`
     : eligibleUsers.length > 0
-    ? `${eligibleUsers.map((id) => `<@${id}>`).join(' ')} — New order ready (**${amount.toLocaleString()} R$**):`
+    ? isPartialPing
+      ? `${eligibleUsers.map((id) => `<@${id}>`).join(' ')} — Big order (**${amount.toLocaleString()} R$**) ready for **Split Claiming**:`
+      : `${eligibleUsers.map((id) => `<@${id}>`).join(' ')} — New order ready (**${amount.toLocaleString()} R$**):`
     : SUB_SELLER_ROLE_ID
     ? `<@&${SUB_SELLER_ROLE_ID}> — New order ready for fulfillment:`
     : undefined;
@@ -867,7 +1007,7 @@ async function runMyStockCommand(interaction) {
   if (isStaff(interaction.member)) {
     const lines = balances
       .filter((b) => (Number(b.stock) || 0) > 0)
-      .map((b) => `• <@${b.userId}>: **${Number(b.stock).toLocaleString()} R$**`);
+      .map((b) => `${statusBadge(b.userId).emoji} <@${b.userId}>: **${Number(b.stock).toLocaleString()} R$**`);
     if (pool > 0) {
       lines.push(`• *General / Unassigned Pool:* **${pool.toLocaleString()} R$**`);
     }
@@ -879,6 +1019,54 @@ async function runMyStockCommand(interaction) {
   }
 
   return interaction.reply({ embeds: [embed], flags: EPHEMERAL });
+}
+
+async function runSubDutyCommand(interaction) {
+  if (!isAuthorizedSubSeller(interaction.member, interaction.user.id, null)) {
+    return interaction.reply({
+      content: 'Only sub-sellers or staff can use `/subduty`.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  const sub = interaction.options.getSubcommand();
+  if (sub === 'view') {
+    const balances = getSubSellerBalances();
+    const seenIds = new Set([
+      ...balances.map((b) => b.userId),
+      ...Object.keys(data.subSellerStatus || {}),
+    ]);
+    const lines = [...seenIds].map((uid) => {
+      const badge = statusBadge(uid);
+      const bal = data.subSellerBalances && data.subSellerBalances[uid];
+      const stk = bal ? Math.max(0, Number(bal.stock) || 0) : 0;
+      const noteText = badge.note ? ` — *"${badge.note}"*` : '';
+      return `${badge.emoji} <@${uid}> \`${badge.label}\` • **${stk.toLocaleString()} R$**${noteText}`;
+    });
+
+    return interaction.reply({
+      embeds: [
+        new EmbedBuilder()
+          .setColor(COLOR)
+          .setTitle('🟢  Sub-Seller Availability')
+          .setDescription(lines.length > 0 ? lines.join('\n').slice(0, 3900) : '*No sub-sellers recorded yet.*')
+          .setFooter({ text: 'Ready sellers are prioritized for dispatch pings' })
+          .setTimestamp(),
+      ],
+      flags: EPHEMERAL,
+    });
+  }
+
+  const note = (interaction.options.getString('note') || '').trim();
+  setSubSellerStatus(interaction.user.id, interaction.user.username, sub, note);
+  refreshSubSellerRoster().catch(() => {});
+
+  const meta = STATUS_META[sub] || STATUS_META.ready;
+  const noteInfo = note ? `\n> Note: *"${note}"*` : '';
+  return interaction.reply({
+    content: `${meta.emoji} Your sub-seller status is now **${meta.label}**.${noteInfo}`,
+    flags: EPHEMERAL,
+  });
 }
 
 async function handleCopyInfo(interaction) {
@@ -1069,6 +1257,23 @@ async function handleSentButton(interaction) {
     });
   }
 
+  const splits = Array.isArray(record.splits) ? record.splits : [];
+  const hasSplits = splits.length > 0;
+  let activeSplit = null;
+  if (hasSplits) {
+    activeSplit = splits.find((s) => s.userId === interaction.user.id && s.status === 'claimed') || null;
+    if (!activeSplit) {
+      const prog = getSplitProgress(record);
+      return interaction.reply({
+        content:
+          prog.unclaimed > 0
+            ? `This is a **Split Claim** order (**${prog.unclaimed.toLocaleString()} R$** still unclaimed). Click **Claim Partial** first to claim your portion before clicking **Send My Split**!`
+            : `All portions of this split order are already claimed or sent by their assigned sub-sellers.`,
+        flags: EPHEMERAL,
+      });
+    }
+  }
+
   if (record.ticketChannelId) {
     const check = await fetchTargetTicketMessage(record);
     if (check.error) {
@@ -1090,6 +1295,7 @@ async function handleSentButton(interaction) {
   if (!FileUploadBuilder || !LabelBuilder) {
     await interaction.deferReply({ flags: EPHEMERAL });
     let partialRemainingShop = 0;
+    let multiSplitRemaining = 0;
     if (record.ticketChannelId) {
       const target = await fetchTargetTicketMessage(record);
       if (target.error) return interaction.editReply(`⚠️ ${target.error}`);
@@ -1101,10 +1307,32 @@ async function handleSentButton(interaction) {
       }
       const res = await markSent(target.mainMsg, target.ticketChannel, target.ticketChannel.guild, interaction.user, null, {
         fulfillmentSource: 'subseller',
+        splitAmount: activeSplit ? activeSplit.amount : null,
       });
       if (res && res.error) return interaction.editReply(res.error);
-      if (res && res.partial) partialRemainingShop = res.remainingAmount || 0;
+      if (res && res.multiSellerSplit) multiSplitRemaining = res.remainingAmount || 0;
+      else if (res && res.partial) partialRemainingShop = res.remainingAmount || 0;
+    } else if (activeSplit && !record.useShopStock) {
+      deductSubSellerStock(activeSplit.amount, interaction.user.id);
     }
+
+    if (activeSplit) {
+      activeSplit.status = 'sent';
+      activeSplit.sentAt = Date.now();
+      saveData();
+      const prog = getSplitProgress(record);
+      if (prog.remainingToDeliver > 0 || multiSplitRemaining > 0) {
+        const msg = await interaction.channel.messages.fetch(record.messageId).catch(() => null);
+        if (msg) {
+          await msg.edit({ embeds: [buildSubSellerEmbed(record)], components: [buildSubSellerButtons(record)] }).catch(() => {});
+        }
+        refreshSubSellerRoster().catch(() => {});
+        return interaction.editReply(
+          `✅ Sent your **${activeSplit.amount.toLocaleString()} R$** split! (**${prog.remainingToDeliver.toLocaleString()} R$** remaining on **#${record.orderId}**.)`
+        );
+      }
+    }
+
     await completeSubSellerCard(interaction, record, null, '', Boolean(record.ticketChannelId), partialRemainingShop);
     return interaction.editReply(
       record.ticketChannelId
@@ -1128,9 +1356,13 @@ async function handleSentButton(interaction) {
     .setRequired(false)
     .setMaxLength(150);
 
+  const modalTitle = activeSplit
+    ? `Send ${activeSplit.amount.toLocaleString()} R$ (#${record.orderId})`
+    : `Send Order #${record.orderId}`;
+
   const modal = new ModalBuilder()
     .setCustomId(`subseller_sent_modal:${recordId}`)
-    .setTitle(`Send Order #${record.orderId}`.slice(0, 45))
+    .setTitle(modalTitle.slice(0, 45))
     .addLabelComponents(
       new LabelBuilder()
         .setLabel('Proof of delivery')
@@ -1183,6 +1415,19 @@ async function handleSentModal(interaction) {
     });
   }
 
+  const splits = Array.isArray(record.splits) ? record.splits : [];
+  const hasSplits = splits.length > 0;
+  let activeSplit = null;
+  if (hasSplits) {
+    activeSplit = splits.find((s) => s.userId === interaction.user.id && s.status === 'claimed') || null;
+    if (!activeSplit) {
+      return interaction.reply({
+        content: 'You do not have an active claimed split on this order. Click **Claim Partial** first!',
+        flags: EPHEMERAL,
+      });
+    }
+  }
+
   let validFiles = [];
   try {
     const files = interaction.fields.getUploadedFiles('subseller_proof');
@@ -1217,6 +1462,7 @@ async function handleSentModal(interaction) {
 
   let deliveredToTicket = false;
   let partialRemainingShop = 0;
+  let multiSplitRemaining = 0;
   if (record.ticketChannelId) {
     const target = await fetchTargetTicketMessage(record);
     if (target.error) {
@@ -1231,12 +1477,37 @@ async function handleSentModal(interaction) {
     const proofs = validFiles.map((a) => ({ url: a.url, name: a.name }));
     const res = await markSent(target.mainMsg, target.ticketChannel, target.ticketChannel.guild, interaction.user, proofs, {
       fulfillmentSource: 'subseller',
+      splitAmount: activeSplit ? activeSplit.amount : null,
     });
     if (res && res.error) {
       return interaction.editReply(res.error);
     }
-    if (res && res.partial) partialRemainingShop = res.remainingAmount || 0;
+    if (res && res.multiSellerSplit) multiSplitRemaining = res.remainingAmount || 0;
+    else if (res && res.partial) partialRemainingShop = res.remainingAmount || 0;
     deliveredToTicket = true;
+  } else if (activeSplit && !record.useShopStock) {
+    deductSubSellerStock(activeSplit.amount, interaction.user.id);
+  }
+
+  if (activeSplit) {
+    activeSplit.status = 'sent';
+    activeSplit.sentAt = Date.now();
+    if (deliveryNote) activeSplit.deliveryNote = deliveryNote;
+    saveData();
+
+    const prog = getSplitProgress(record);
+    if (prog.remainingToDeliver > 0 || multiSplitRemaining > 0) {
+      const msg = await interaction.channel.messages.fetch(record.messageId).catch(() => null);
+      if (msg) {
+        await msg.edit({ embeds: [buildSubSellerEmbed(record)], components: [buildSubSellerButtons(record)] }).catch(() => {});
+      }
+      refreshSubSellerRoster().catch(() => {});
+      return interaction.editReply(
+        `✅ Sent your **${activeSplit.amount.toLocaleString()} R$** split${
+          deliveredToTicket ? ` directly to <#${record.ticketChannelId}>` : ''
+        }! (**${prog.remainingToDeliver.toLocaleString()} R$** remaining on **#${record.orderId}**.)`
+      );
+    }
   }
 
   await completeSubSellerCard(
@@ -1281,6 +1552,13 @@ async function handleClaimButton(interaction) {
     });
   }
 
+  if (Array.isArray(record.splits) && record.splits.length > 0) {
+    return interaction.reply({
+      content: 'This order is using **Multi-Seller Split Claiming**. Use **Claim Partial** or **Send My Split** instead.',
+      flags: EPHEMERAL,
+    });
+  }
+
   if (record.claimedById) {
     if (record.claimedById === interaction.user.id || isStaff(interaction.member)) {
       delete record.claimedById;
@@ -1320,6 +1598,147 @@ async function handleClaimButton(interaction) {
       }).catch(() => {});
     }
   }
+}
+
+async function handleSplitButton(interaction) {
+  const recordId = interaction.customId.slice('subseller_split:'.length);
+  const record = data.subSellerOrders && data.subSellerOrders[recordId];
+
+  if (!record) {
+    return interaction.reply({ content: 'This sub-seller order record was not found.', flags: EPHEMERAL });
+  }
+  if (!isAuthorizedSubSeller(interaction.member, interaction.user.id, record)) {
+    return interaction.reply({ content: 'Only staff or members with the Sub-Seller role can split-claim this order.', flags: EPHEMERAL });
+  }
+  if (record.status === 'delivered') {
+    return interaction.reply({ content: 'This sub-seller order has already been sent.', flags: EPHEMERAL });
+  }
+  if (record.claimedById) {
+    return interaction.reply({
+      content: `This order was already fully claimed by <@${record.claimedById}>.`,
+      flags: EPHEMERAL,
+    });
+  }
+
+  if (!Array.isArray(record.splits)) record.splits = [];
+
+  // If caller already has an active claimed split, clicking releases their unclaimed split
+  const existingClaimedIdx = record.splits.findIndex(
+    (s) => s.userId === interaction.user.id && s.status === 'claimed'
+  );
+  if (existingClaimedIdx !== -1) {
+    const removed = record.splits.splice(existingClaimedIdx, 1)[0];
+    saveData();
+    await interaction.update({
+      embeds: [buildSubSellerEmbed(record)],
+      components: [buildSubSellerButtons(record)],
+    });
+    await interaction.followUp({
+      content: `Released your **${Number(removed.amount).toLocaleString()} R$** split claim on **#${record.orderId}**.`,
+      flags: EPHEMERAL,
+    }).catch(() => {});
+    return;
+  }
+
+  const prog = getSplitProgress(record);
+  if (prog.unclaimed <= 0) {
+    return interaction.reply({
+      content: `All **${prog.total.toLocaleString()} R$** of this order are already claimed!`,
+      flags: EPHEMERAL,
+    });
+  }
+
+  const ownBal = (data.subSellerBalances && data.subSellerBalances[interaction.user.id]?.stock) || 0;
+  const defaultAmt = ownBal > 0 ? Math.min(prog.unclaimed, ownBal) : prog.unclaimed;
+
+  const modal = new ModalBuilder()
+    .setCustomId(`subseller_split_modal:${recordId}`)
+    .setTitle(`Split Claim #${record.orderId} (${prog.unclaimed.toLocaleString()} R$ left)`.slice(0, 45));
+
+  modal.addComponents(
+    new ActionRowBuilder().addComponents(
+      new TextInputBuilder()
+        .setCustomId('split_robux_amount')
+        .setLabel(`How much Robux will you send? (Max ${prog.unclaimed.toLocaleString()})`)
+        .setPlaceholder(`e.g. ${defaultAmt}`)
+        .setValue(String(defaultAmt))
+        .setStyle(TextInputStyle.Short)
+        .setRequired(true)
+        .setMaxLength(10)
+    )
+  );
+
+  return interaction.showModal(modal);
+}
+
+async function handleSplitModal(interaction) {
+  const recordId = interaction.customId.slice('subseller_split_modal:'.length);
+  const record = data.subSellerOrders && data.subSellerOrders[recordId];
+
+  if (!record) {
+    return interaction.reply({ content: 'This sub-seller order record was not found.', flags: EPHEMERAL });
+  }
+  if (!isAuthorizedSubSeller(interaction.member, interaction.user.id, record)) {
+    return interaction.reply({ content: 'Only staff or members with the Sub-Seller role can split-claim this order.', flags: EPHEMERAL });
+  }
+  if (record.status === 'delivered' || record.claimedById) {
+    return interaction.reply({ content: 'This order is no longer available for split claiming.', flags: EPHEMERAL });
+  }
+
+  const raw = (interaction.fields.getTextInputValue('split_robux_amount') || '').replace(/,/g, '').trim();
+  if (!/^\d+$/.test(raw)) {
+    return interaction.reply({ content: 'Please enter a valid whole Robux number.', flags: EPHEMERAL });
+  }
+  const splitAmt = parseInt(raw, 10);
+  if (splitAmt < 1) {
+    return interaction.reply({ content: 'Split amount must be at least **1 Robux**.', flags: EPHEMERAL });
+  }
+
+  if (!Array.isArray(record.splits)) record.splits = [];
+  const prog = getSplitProgress(record);
+  if (splitAmt > prog.unclaimed) {
+    return interaction.reply({
+      content: `Only **${prog.unclaimed.toLocaleString()} R$** remains unclaimed on this order!`,
+      flags: EPHEMERAL,
+    });
+  }
+
+  const alreadyClaimed = record.splits.find((s) => s.userId === interaction.user.id && s.status === 'claimed');
+  if (alreadyClaimed) {
+    alreadyClaimed.amount += splitAmt;
+    alreadyClaimed.claimedAt = Date.now();
+  } else {
+    record.splits.push({
+      userId: interaction.user.id,
+      username: interaction.user.username,
+      amount: splitAmt,
+      status: 'claimed',
+      claimedAt: Date.now(),
+    });
+  }
+  saveData();
+
+  const msg = await interaction.channel.messages.fetch(record.messageId).catch(() => null);
+  if (msg) {
+    await msg.edit({
+      embeds: [buildSubSellerEmbed(record)],
+      components: [buildSubSellerButtons(record)],
+    }).catch(() => {});
+  }
+
+  const ownBal = (data.subSellerBalances && data.subSellerBalances[interaction.user.id]?.stock) || 0;
+  const stockWarn =
+    !record.useShopStock && ownBal < splitAmt
+      ? `\n⚠️ Reminder: your recorded \`/mystock\` is **${ownBal.toLocaleString()} R$** (less than **${splitAmt.toLocaleString()} R$**).`
+      : '';
+
+  const newProg = getSplitProgress(record);
+  return interaction.reply({
+    content:
+      `✅ Claimed **${splitAmt.toLocaleString()} R$** on **#${record.orderId}**! ` +
+      `Click **Send My Split** once delivered. (*${newProg.unclaimed.toLocaleString()} R$ still unclaimed*)${stockWarn}`,
+    flags: EPHEMERAL,
+  });
 }
 
 async function handleForwardButton(interaction) {
@@ -1374,6 +1793,10 @@ async function handle(interaction) {
       await runMyStockCommand(interaction);
       return true;
     }
+    if (interaction.commandName === 'subduty') {
+      await runSubDutyCommand(interaction);
+      return true;
+    }
   }
 
   if (interaction.isButton()) {
@@ -1385,12 +1808,28 @@ async function handle(interaction) {
       await handleClaimButton(interaction);
       return true;
     }
+    if (interaction.customId.startsWith('subseller_split:')) {
+      await handleSplitButton(interaction);
+      return true;
+    }
     if (interaction.customId.startsWith('subseller_sent:') || interaction.customId.startsWith('subseller_done:')) {
       await handleSentButton(interaction);
       return true;
     }
     if (interaction.customId.startsWith('forward_subseller:')) {
       await handleForwardButton(interaction);
+      return true;
+    }
+    if (interaction.customId === 'subseller_roster_duty') {
+      if (!isAuthorizedSubSeller(interaction.member, interaction.user.id, null)) {
+        await interaction.reply({ content: 'Only sub-sellers or staff can toggle availability status.', flags: EPHEMERAL });
+        return true;
+      }
+      const cur = getSubSellerStatus(interaction.user.id).status;
+      const order = ['ready', 'busy', 'offline'];
+      const next = order[(order.indexOf(cur) + 1) % order.length];
+      setSubSellerStatus(interaction.user.id, interaction.user.username, next, '');
+      await interaction.update(buildSubSellerRosterPayload());
       return true;
     }
     if (interaction.customId === 'subseller_roster_mystock') {
@@ -1451,6 +1890,10 @@ async function handle(interaction) {
         content: `✅ Updated your sub-seller stock: \`${prev.toLocaleString()} R$\` ➔ **\`${nextStock.toLocaleString()} R$\`**.`,
         flags: EPHEMERAL,
       });
+      return true;
+    }
+    if (interaction.customId.startsWith('subseller_split_modal:')) {
+      await handleSplitModal(interaction);
       return true;
     }
     if (

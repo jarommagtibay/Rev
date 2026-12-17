@@ -158,11 +158,12 @@ function entryShopReserve(e) {
 
 function entrySubSellerReserve(e) {
   if (!e || e.type === 'game' || e.type === 'giftcard' || e.onHold) return 0;
+  const delivered = Math.max(0, Number(e.subSellerDeliveredAmount) || 0);
   if (e.isSplitOrder) {
-    return e.subSellerSent ? 0 : Math.max(0, Number(e.subSellerAmount) || 0);
+    return e.subSellerSent ? 0 : Math.max(0, (Number(e.subSellerAmount) || 0) - delivered);
   }
   if (!e.isSubSeller) return 0;
-  return e.subSellerSent ? 0 : Math.max(0, Number(e.amount) || 0);
+  return e.subSellerSent ? 0 : Math.max(0, (Number(e.amount) || 0) - delivered);
 }
 
 function queueReservedStock(excludeChannelId = null) {

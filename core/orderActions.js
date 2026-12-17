@@ -163,6 +163,69 @@ function syncOrderAmount(embed, amount, price) {
   embed.setDescription(orderHeadline(`${amount.toLocaleString()} Robux`, priceText));
 }
 
+// Helper: updates ticket embed & sends a partial split-delivery message with proof(s)
+async function sendPartialDeliveryUpdate({
+  message,
+  embed,
+  channel,
+  guild,
+  entry,
+  statusText,
+  title,
+  text,
+  footer,
+  proofs,
+  filePrefix = 'part-proof',
+}) {
+  setStatusField(embed, statusText);
+  await message.edit({
+    embeds: [embed],
+    components: ticketRows('processing', true, true, Boolean(entry && entry.onHold), Boolean(entry && entry.isExpress), false),
+  });
+
+  const partOpts = {
+    userId: getCustomerId(channel),
+    title,
+    text,
+    footer,
+  };
+
+  if (proofs.length) {
+    const partName = (idx, ext) => (proofs.length === 1 ? `${filePrefix}${ext}` : `${filePrefix}-${idx + 1}${ext}`);
+    partOpts.extraFiles = proofs.map((p, idx) => {
+      const ext = (path.extname(p.name || '') || '.png').toLowerCase();
+      return new AttachmentBuilder(p.url, { name: partName(idx, ext) });
+    });
+    partOpts.extraEmbeds = proofs.map((p, idx) => {
+      const ext = (path.extname(p.name || '') || '.png').toLowerCase();
+      const b = new EmbedBuilder().setColor(COLOR).setImage(`attachment://${partName(idx, ext)}`);
+      if (idx === 0) b.setTitle(M.sent.proofTitle);
+      return b;
+    });
+  }
+
+  try {
+    await channel.send(ticketMessage(null, partOpts));
+  } catch (err) {
+    console.error('Could not upload partial proof picture:', err);
+    await channel.send(
+      ticketMessage(null, {
+        userId: partOpts.userId,
+        title: partOpts.title,
+        text: partOpts.text,
+        footer: partOpts.footer,
+        extraEmbeds: proofs.map((p, idx) => {
+          const b = new EmbedBuilder().setColor(COLOR).setImage(p.url);
+          if (idx === 0) b.setTitle(M.sent.proofTitle);
+          return b;
+        }),
+      })
+    );
+  }
+
+  await refreshQueue(guild);
+}
+
 // Deducts the stock, takes the order out of the queue and posts the Vouch button
 async function markSentUnlocked(message, channel, guild, user, proof, opts = {}) {
   const embed = EmbedBuilder.from(message.embeds[0]);
@@ -192,12 +255,56 @@ async function markSentUnlocked(message, channel, guild, user, proof, opts = {})
   const proofs = Array.isArray(proof) ? proof : proof ? [proof] : [];
 
   let subSellerStockUpdated = false;
+  const requestedSplitAmt =
+    source === 'subseller' && opts.splitAmount && Number(opts.splitAmount) > 0
+      ? Math.floor(Number(opts.splitAmount))
+      : null;
+
   if (isSplit) {
     if (source === 'subseller') {
       if (entry.subSellerSent) {
         return { error: `The sub-seller portion (**${entry.subSellerAmount.toLocaleString()} R$**) was already sent.` };
       }
-      subSellerStockUpdated = deductSubSellerStock(entry.subSellerAmount, entry.subSellerId);
+      const alreadySub = Math.max(0, Number(entry.subSellerDeliveredAmount) || 0);
+      const remainingSub = Math.max(0, entry.subSellerAmount - alreadySub);
+      const deductAmt = requestedSplitAmt ? Math.min(remainingSub, requestedSplitAmt) : remainingSub;
+      if (deductAmt <= 0) {
+        return { error: `The sub-seller portion (**${entry.subSellerAmount.toLocaleString()} R$**) was already sent.` };
+      }
+      subSellerStockUpdated = deductSubSellerStock(deductAmt, user.id || entry.subSellerId);
+      entry.subSellerDeliveredAmount = alreadySub + deductAmt;
+      if (!Array.isArray(entry.subSellerParts)) entry.subSellerParts = [];
+      entry.subSellerParts.push({ userId: user.id, username: user.username, amount: deductAmt, sentAt: Date.now() });
+
+      const leftSub = Math.max(0, entry.subSellerAmount - entry.subSellerDeliveredAmount);
+      if (leftSub > 0) {
+        saveData();
+        postStockBoard().catch(() => {});
+        try {
+          require('../features/subseller').refreshSubSellerRoster().catch(() => {});
+        } catch {}
+
+        const totalDone = (entry.shopSent ? entry.shopAmount : 0) + entry.subSellerDeliveredAmount;
+        const totalLeft = Math.max(0, amount - totalDone);
+        await sendPartialDeliveryUpdate({
+          message,
+          embed,
+          channel,
+          guild,
+          entry,
+          statusText: `Partial Sent: ${totalDone.toLocaleString()} / ${amount.toLocaleString()} R$ • Waiting ${totalLeft.toLocaleString()} R$`,
+          title: `📦  Partial Delivery Sent — ${deductAmt.toLocaleString()} Robux`,
+          text:
+            `Sent by **${user.username}**!\n` +
+            `• **Progress:** **${totalDone.toLocaleString()} / ${amount.toLocaleString()} Robux** delivered\n` +
+            `• **Remaining:** **${totalLeft.toLocaleString()} Robux** will be delivered next.`,
+          footer: `Order #${entry.orderId || ''} • Split Delivery`,
+          proofs,
+          filePrefix: 'split-proof',
+        });
+        return { partial: true, multiSellerSplit: true, part: 'subseller', partAmount: deductAmt, remainingAmount: totalLeft };
+      }
+
       entry.subSellerSent = true;
       entry.subSellerSentAt = Date.now();
       entry.subSellerStaffId = user.id;
@@ -224,7 +331,7 @@ async function markSentUnlocked(message, channel, guild, user, proof, opts = {})
     if (!bothDone) {
       const partAmount = source === 'subseller' ? entry.subSellerAmount : entry.shopAmount;
       const partLabel = source === 'subseller' ? 'Sub-Seller Stock' : 'Shop Stock';
-      const remainingAmount = source === 'subseller' ? entry.shopAmount : entry.subSellerAmount;
+      const remainingAmount = source === 'subseller' ? entry.shopAmount : Math.max(0, entry.subSellerAmount - (entry.subSellerDeliveredAmount || 0));
       const remainingLabel = source === 'subseller' ? 'Shop Stock' : 'Sub-Seller Stock';
 
       saveData();
@@ -234,58 +341,21 @@ async function markSentUnlocked(message, channel, guild, user, proof, opts = {})
         postStockBoard().catch(() => {});
       }
 
-      setStatusField(
+      await sendPartialDeliveryUpdate({
+        message,
         embed,
-        `1/2 Sent: ${partAmount.toLocaleString()} R$ (${partLabel}) • Waiting ${remainingAmount.toLocaleString()} R$ (${remainingLabel})`
-      );
-      await message.edit({
-        embeds: [embed],
-        components: ticketRows('processing', true, true, Boolean(entry && entry.onHold), Boolean(entry && entry.isExpress), false),
-      });
-
-      const partOpts = {
-        userId: getCustomerId(channel),
+        channel,
+        guild,
+        entry,
+        statusText: `1/2 Sent: ${partAmount.toLocaleString()} R$ (${partLabel}) • Waiting ${remainingAmount.toLocaleString()} R$ (${remainingLabel})`,
         title: `📦  Part 1/2 Sent — ${partAmount.toLocaleString()} Robux (${partLabel})`,
         text:
           `Sent by **${user.username}**!\n` +
           `The remaining **${remainingAmount.toLocaleString()} Robux** (from **${remainingLabel}**) will be delivered next.`,
         footer: `Order #${entry.orderId || ''} • Split Delivery (1/2)`,
-      };
-
-      if (proofs.length) {
-        const partName = (idx, ext) => (proofs.length === 1 ? `part1-proof${ext}` : `part1-proof-${idx + 1}${ext}`);
-        partOpts.extraFiles = proofs.map((p, idx) => {
-          const ext = (path.extname(p.name || '') || '.png').toLowerCase();
-          return new AttachmentBuilder(p.url, { name: partName(idx, ext) });
-        });
-        partOpts.extraEmbeds = proofs.map((p, idx) => {
-          const ext = (path.extname(p.name || '') || '.png').toLowerCase();
-          const b = new EmbedBuilder().setColor(COLOR).setImage(`attachment://${partName(idx, ext)}`);
-          if (idx === 0) b.setTitle(M.sent.proofTitle);
-          return b;
-        });
-      }
-
-      try {
-        await channel.send(ticketMessage(null, partOpts));
-      } catch (err) {
-        console.error('Could not upload partial proof picture:', err);
-        await channel.send(
-          ticketMessage(null, {
-            userId: partOpts.userId,
-            title: partOpts.title,
-            text: partOpts.text,
-            footer: partOpts.footer,
-            extraEmbeds: proofs.map((p, idx) => {
-              const b = new EmbedBuilder().setColor(COLOR).setImage(p.url);
-              if (idx === 0) b.setTitle(M.sent.proofTitle);
-              return b;
-            }),
-          })
-        );
-      }
-
-      await refreshQueue(guild);
+        proofs,
+        filePrefix: 'part1-proof',
+      });
       return { partial: true, part: source, partAmount, remainingAmount };
     }
   } else {
@@ -298,7 +368,42 @@ async function markSentUnlocked(message, channel, guild, user, proof, opts = {})
     if (usesShopStock) {
       data.stock -= amount;
     } else if (robux && entry && entry.isSubSeller) {
-      subSellerStockUpdated = deductSubSellerStock(amount, entry.subSellerId);
+      const alreadySub = Math.max(0, Number(entry.subSellerDeliveredAmount) || 0);
+      const remainingSub = Math.max(0, amount - alreadySub);
+      const deductAmt = requestedSplitAmt ? Math.min(remainingSub, requestedSplitAmt) : remainingSub;
+      if (deductAmt > 0) {
+        subSellerStockUpdated = deductSubSellerStock(deductAmt, user.id || entry.subSellerId);
+        entry.subSellerDeliveredAmount = alreadySub + deductAmt;
+        if (!Array.isArray(entry.subSellerParts)) entry.subSellerParts = [];
+        entry.subSellerParts.push({ userId: user.id, username: user.username, amount: deductAmt, sentAt: Date.now() });
+      }
+      const leftSub = Math.max(0, amount - (entry.subSellerDeliveredAmount || 0));
+      if (leftSub > 0) {
+        saveData();
+        postStockBoard().catch(() => {});
+        try {
+          require('../features/subseller').refreshSubSellerRoster().catch(() => {});
+        } catch {}
+
+        await sendPartialDeliveryUpdate({
+          message,
+          embed,
+          channel,
+          guild,
+          entry,
+          statusText: `Partial Sent: ${entry.subSellerDeliveredAmount.toLocaleString()} / ${amount.toLocaleString()} R$ • Waiting ${leftSub.toLocaleString()} R$`,
+          title: `📦  Partial Delivery Sent — ${deductAmt.toLocaleString()} Robux`,
+          text:
+            `Sent by **${user.username}**!\n` +
+            `• **Progress:** **${entry.subSellerDeliveredAmount.toLocaleString()} / ${amount.toLocaleString()} Robux** delivered\n` +
+            `• **Remaining:** **${leftSub.toLocaleString()} Robux** will be delivered next.`,
+          footer: `Order #${entry.orderId || ''} • Split Delivery`,
+          proofs,
+          filePrefix: 'split-proof',
+        });
+        return { partial: true, multiSellerSplit: true, part: 'subseller', partAmount: deductAmt, remainingAmount: leftSub };
+      }
+      entry.subSellerSent = true;
     }
   }
   if (entry) {
@@ -351,11 +456,14 @@ async function markSentUnlocked(message, channel, guild, user, proof, opts = {})
 
   // Order sent message (text inside the embed, proof picture under it),
   // then a new message at the bottom with the Vouch button
+  const hasMultiSellerSplits = Boolean(
+    entry && Array.isArray(entry.subSellerParts) && entry.subSellerParts.length > 1
+  );
   const finalPartAmount = isSplit
     ? source === 'subseller'
-      ? entry.subSellerAmount
+      ? requestedSplitAmt || entry.subSellerAmount
       : entry.shopAmount
-    : amount;
+    : requestedSplitAmt || amount;
   const finalPartLabel = source === 'subseller' ? 'Sub-Seller Stock' : 'Shop Stock';
   const sentOptions = isSplit
     ? {
@@ -366,6 +474,16 @@ async function markSentUnlocked(message, channel, guild, user, proof, opts = {})
           `Both parts (**${entry.shopAmount.toLocaleString()} R$** Shop + **${entry.subSellerAmount.toLocaleString()} R$** Sub-Seller = **${amount.toLocaleString()} Robux**) have now been delivered. ` +
           `Please double-check your Roblox account and leave a vouch below!`,
         footer: `Order #${entry.orderId || ''} • Split Delivery Complete (2/2)`,
+      }
+    : hasMultiSellerSplits
+    ? {
+        userId: getCustomerId(channel),
+        title: `📦  Final Split Sent — ${finalPartAmount.toLocaleString()} Robux (100% Delivered)`,
+        text:
+          `Remaining **${finalPartAmount.toLocaleString()} Robux** sent by **${user.username}**!\n\n` +
+          `All **${amount.toLocaleString()} Robux** have now been delivered across ${entry.subSellerParts.length} sub-seller parts. ` +
+          `Please double-check your Roblox account and leave a vouch below!`,
+        footer: `Order #${entry.orderId || ''} • Multi-Seller Split Complete`,
       }
     : {
         userId: getCustomerId(channel),
