@@ -58,6 +58,7 @@ function loadData() {
           ? Math.max(0, d.subSellerStock)
           : 0,
       concierge: d.concierge && typeof d.concierge === 'object' ? d.concierge : {},
+      buyerTitles: d.buyerTitles && typeof d.buyerTitles === 'object' ? d.buyerTitles : {},
     };
   } catch (err) {
     // If data.json exists but is broken, keep a copy so it is not overwritten and lost
@@ -107,6 +108,7 @@ function loadData() {
       subSellerBalances: {},
       subSellerPoolStock: 0,
       concierge: {},
+      buyerTitles: {},
     };
   }
 }
@@ -612,6 +614,85 @@ function updateConciergeConfig(patch = {}) {
   return next;
 }
 
+function getBuyerRank(totalOrders, totalSpent) {
+  if (totalOrders >= 20 || totalSpent >= 7500) {
+    return { key: 'whale', name: 'REVÉUX WHALE', accent: '#f59e0b', accentSoft: '#451a03' };
+  }
+  if (totalOrders >= 12 || totalSpent >= 3500) {
+    return { key: 'diamond', name: 'DIAMOND ELITE', accent: '#38bdf8', accentSoft: '#0c2d48' };
+  }
+  if (totalOrders >= 6 || totalSpent >= 1500) {
+    return { key: 'gold', name: 'GOLD VIP', accent: '#fbbf24', accentSoft: '#3f2a06' };
+  }
+  if (totalOrders >= 3 || totalSpent >= 500) {
+    return { key: 'silver', name: 'SILVER VIP', accent: '#cbd5e1', accentSoft: '#1e293b' };
+  }
+  if (totalOrders >= 1) {
+    return { key: 'bronze', name: 'BRONZE MEMBER', accent: '#fb923c', accentSoft: '#3b1908' };
+  }
+  return { key: 'starter', name: 'NEWCOMER', accent: '#e63946', accentSoft: '#3a0a10' };
+}
+
+function getBuyerStats(userId) {
+  const orders = (data.ordersLog || []).filter((o) => o && o.userId === userId);
+  const totalOrders = orders.length;
+  let totalRobux = 0;
+  let totalSpent = 0;
+  let totalTips = 0;
+  let expressOrders = 0;
+  let nightOrders = 0;
+  let fastestMinutes = null;
+  const catCounts = {};
+
+  for (const o of orders) {
+    const isRobux = !o.type || o.type === 'robux';
+    if (isRobux) totalRobux += Number(o.amount) || 0;
+    totalSpent += Number(o.price) || 0;
+    totalTips += Number(o.tipAmount) || 0;
+    if (Number(o.expressFee) > 0) expressOrders += 1;
+
+    const cat = o.gameName || (isRobux ? 'Roblox' : 'Shop');
+    catCounts[cat] = (catCounts[cat] || 0) + 1;
+
+    if (o.paidAt && o.sentAt && o.sentAt >= o.paidAt) {
+      const mins = Math.max(1, Math.round((o.sentAt - o.paidAt) / 60000));
+      if (fastestMinutes === null || mins < fastestMinutes) fastestMinutes = mins;
+    }
+
+    const ts = o.completedAt || o.sentAt || 0;
+    if (ts) {
+      const hour = new Date(ts).getHours();
+      if (hour >= 22 || hour < 5) nightOrders += 1;
+    }
+  }
+
+  let favoriteCategory = 'None yet';
+  let topCount = 0;
+  for (const [cat, cnt] of Object.entries(catCounts)) {
+    if (cnt > topCount) {
+      topCount = cnt;
+      favoriteCategory = cat;
+    }
+  }
+
+  const rank = getBuyerRank(totalOrders, totalSpent);
+  const savedRoblox = getSavedAccount(userId, 'robux');
+
+  return {
+    totalOrders,
+    totalRobux,
+    totalSpent,
+    totalTips,
+    expressOrders,
+    nightOrders,
+    fastestMinutes,
+    favoriteCategory,
+    rank,
+    robloxUsername: savedRoblox?.username || null,
+    lastOrder: orders.length > 0 ? orders[orders.length - 1] : null,
+  };
+}
+
 recomputeSubSellerStock();
 
 module.exports = {
@@ -651,4 +732,6 @@ module.exports = {
   deductSubSellerStock,
   getConciergeConfig,
   updateConciergeConfig,
+  getBuyerRank,
+  getBuyerStats,
 };

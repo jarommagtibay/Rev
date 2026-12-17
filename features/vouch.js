@@ -13,7 +13,8 @@ const {
 const { COLOR, VOUCH_CHANNEL_ID } = require('../config');
 const client = require('../core/client');
 const M = require('../messages');
-const { data, saveData, recordStaffAction, recordRating } = require('../core/data');
+const { data, saveData, recordStaffAction, recordRating, getBuyerStats } = require('../core/data');
+const { generateVouchSpotlightCard } = require('../core/buyerCard');
 const { clearUnvouchedBuyer } = require('../core/unvouched');
 const {
   EPHEMERAL,
@@ -36,6 +37,112 @@ const {
   postReceipt,
   findStaffFromEmbed,
 } = require('../core/ticket');
+
+async function postVouchToChannel({
+  user,
+  vouchText,
+  rating,
+  orderId,
+  channelId = null,
+  productText = '',
+  extraFields = [],
+  attachment = null,
+}) {
+  const vouchChannel = await client.channels.fetch(VOUCH_CHANNEL_ID);
+  const cleanOrderId = String(orderId || 'REV-XXXX').replace(/[`#]/g, '').trim();
+
+  const loggedOrder = (data.ordersLog || [])
+    .slice()
+    .reverse()
+    .find(
+      (o) =>
+        (cleanOrderId && cleanOrderId !== 'REV-XXXX' && o.orderId === cleanOrderId) ||
+        (channelId && o.channelId === channelId)
+    );
+
+  let deliveryMinutes = null;
+  if (loggedOrder && loggedOrder.paidAt && loggedOrder.sentAt && loggedOrder.sentAt >= loggedOrder.paidAt) {
+    deliveryMinutes = Math.max(1, Math.round((loggedOrder.sentAt - loggedOrder.paidAt) / 60000));
+  }
+
+  const resolvedProduct =
+    productText ||
+    (loggedOrder
+      ? loggedOrder.gameName && loggedOrder.gameName !== 'Roblox'
+        ? `${loggedOrder.gameName} • ${loggedOrder.label}`
+        : loggedOrder.label || `${loggedOrder.amount || 0} Robux`
+      : 'Revéux Order');
+
+  const buyerStats = getBuyerStats(user.id);
+  const spotlightFile = await generateVouchSpotlightCard({
+    orderId: cleanOrderId,
+    username: user.username,
+    avatarUrl: user.displayAvatarURL({ extension: 'png', size: 128 }),
+    rankName: buyerStats.rank.name,
+    rankAccent: buyerStats.rank.accent,
+    productText: resolvedProduct,
+    rating,
+    vouchText,
+    deliveryMinutes,
+  });
+
+  const vouchEmbed = new EmbedBuilder()
+    .setTitle('⭐  New Verified Vouch')
+    .setColor(COLOR)
+    .setDescription(vouchText)
+    .addFields(
+      { name: 'Customer', value: `${user}`, inline: true },
+      ...extraFields,
+      { name: 'Rating', value: '⭐'.repeat(rating), inline: true }
+    )
+    .setTimestamp();
+
+  if (deliveryMinutes != null) {
+    vouchEmbed.addFields({ name: 'Delivery Speed', value: `⚡ ${deliveryMinutes}m`, inline: true });
+  }
+
+  const files = [];
+  const embeds = [vouchEmbed];
+
+  if (spotlightFile) {
+    vouchEmbed.setImage(`attachment://${spotlightFile.name}`);
+    files.push(spotlightFile);
+  } else {
+    vouchEmbed.setThumbnail(user.displayAvatarURL());
+  }
+
+  let proofFile = null;
+  if (attachment) {
+    const ext = (path.extname(attachment.name || '') || '.png').toLowerCase();
+    const proofName = `vouch-proof${ext}`;
+    proofFile = new AttachmentBuilder(attachment.url, { name: proofName });
+    if (spotlightFile) {
+      embeds.push(
+        new EmbedBuilder()
+          .setColor(COLOR)
+          .setTitle('📸  Customer Proof')
+          .setImage(`attachment://${proofName}`)
+      );
+    } else {
+      vouchEmbed.setImage(`attachment://${proofName}`);
+    }
+    files.push(proofFile);
+  }
+
+  try {
+    await vouchChannel.send({ embeds, files });
+  } catch (err) {
+    if (!attachment) throw err;
+    console.error('Could not upload the vouch picture:', err);
+    if (spotlightFile) {
+      embeds[1].setImage(attachment.url);
+      await vouchChannel.send({ embeds, files: [spotlightFile] });
+    } else {
+      vouchEmbed.setImage(attachment.url);
+      await vouchChannel.send({ embeds: [vouchEmbed] });
+    }
+  }
+}
 
 const commands = [];
 
@@ -240,54 +347,34 @@ async function postVouch(interaction) {
   const amountField = (ticketEmbed.data.fields || []).find((f) => f.name === 'Robux Amount');
   const gameField = (ticketEmbed.data.fields || []).find((f) => f.name === 'Game');
   const packageField = (ticketEmbed.data.fields || []).find((f) => f.name === 'Package');
+  const orderIdField = (ticketEmbed.data.fields || []).find((f) => f.name === 'Order ID');
+  const orderId = orderIdField ? orderIdField.value.replace(/[`#]/g, '').trim() : 'REV-XXXX';
 
-  const vouchEmbed = new EmbedBuilder()
-    .setTitle('New Vouch')
-    .setColor(COLOR)
-    .setDescription(vouchText)
-    .setThumbnail(interaction.user.displayAvatarURL())
-    .addFields({ name: 'Customer', value: `${interaction.user}`, inline: true })
-    .setTimestamp();
-
+  const extraFields = [];
+  let productText = '';
   if (amountField) {
-    vouchEmbed.addFields({
-      name: 'Robux Amount',
-      value: amountField.value,
-      inline: true,
-    });
+    extraFields.push({ name: 'Robux Amount', value: amountField.value, inline: true });
+    productText = `${amountField.value} Robux`;
   }
   if (gameField && packageField) {
-    vouchEmbed.addFields(
+    extraFields.push(
       { name: 'Game', value: gameField.value, inline: true },
       { name: 'Package', value: packageField.value, inline: true }
     );
-  }
-  vouchEmbed.addFields({
-    name: 'Rating',
-    value: '⭐'.repeat(finalRating),
-    inline: true,
-  });
-
-  // Show the customer's picture inside the vouch
-  let proofFile = null;
-  if (attachment) {
-    const ext = (path.extname(attachment.name || '') || '.png').toLowerCase();
-    const proofName = `vouch-proof${ext}`;
-    vouchEmbed.setImage(`attachment://${proofName}`);
-    proofFile = new AttachmentBuilder(attachment.url, { name: proofName });
+    productText = `${gameField.value} • ${packageField.value}`;
   }
 
   try {
-    const vouchChannel = await client.channels.fetch(VOUCH_CHANNEL_ID);
-    try {
-      await vouchChannel.send({ embeds: [vouchEmbed], files: proofFile ? [proofFile] : [] });
-    } catch (err) {
-      if (!attachment) throw err;
-      // Could not re-upload the picture: link it directly instead
-      console.error('Could not upload the vouch picture:', err);
-      vouchEmbed.setImage(attachment.url);
-      await vouchChannel.send({ embeds: [vouchEmbed] });
-    }
+    await postVouchToChannel({
+      user: interaction.user,
+      vouchText,
+      rating: finalRating,
+      orderId,
+      channelId: interaction.channel.id,
+      productText,
+      extraFields,
+      attachment,
+    });
   } catch (err) {
     console.error('Could not post vouch:', err);
     return interaction.followUp({
@@ -318,8 +405,6 @@ async function postVouch(interaction) {
   }
 
   // Record star rating and update orders log
-  const orderIdField = (ticketEmbed.data.fields || []).find((f) => f.name === 'Order ID');
-  const orderId = orderIdField ? orderIdField.value.replace(/[`#]/g, '').trim() : 'REV-XXXX';
   recordRating(finalRating, orderId, interaction.user.id, vouchText);
   if (Array.isArray(data.ordersLog)) {
     for (const ord of data.ordersLog) {
@@ -471,38 +556,17 @@ async function vouchUnlockForm(interaction) {
   await interaction.deferReply({ flags: EPHEMERAL });
 
   const finalRating = ratingText ? Number(ratingText) : 5;
-  const vouchEmbed = new EmbedBuilder()
-    .setTitle('New Vouch')
-    .setColor(COLOR)
-    .setDescription(vouchText)
-    .setThumbnail(interaction.user.displayAvatarURL())
-    .addFields(
-      { name: 'Customer', value: `${interaction.user}`, inline: true },
-      { name: 'Order ID', value: `#${orderId}`, inline: true },
-      { name: 'Rating', value: '⭐'.repeat(finalRating), inline: true }
-    )
-    .setTimestamp();
-
-  let proofFile = null;
-  if (attachment) {
-    const ext = (path.extname(attachment.name || '') || '.png').toLowerCase();
-    const proofName = `vouch-proof${ext}`;
-    vouchEmbed.setImage(`attachment://${proofName}`);
-    proofFile = new AttachmentBuilder(attachment.url, { name: proofName });
-  }
 
   if (VOUCH_CHANNEL_ID) {
     try {
-      const vouchChannel = await client.channels.fetch(VOUCH_CHANNEL_ID).catch(() => null);
-      if (vouchChannel) {
-        try {
-          await vouchChannel.send({ embeds: [vouchEmbed], files: proofFile ? [proofFile] : [] });
-        } catch (uploadErr) {
-          if (!attachment) throw uploadErr;
-          vouchEmbed.setImage(attachment.url);
-          await vouchChannel.send({ embeds: [vouchEmbed] });
-        }
-      }
+      await postVouchToChannel({
+        user: interaction.user,
+        vouchText,
+        rating: finalRating,
+        orderId,
+        extraFields: [{ name: 'Order ID', value: `#${orderId}`, inline: true }],
+        attachment,
+      });
     } catch (err) {
       console.error('Could not post vouch from unlock modal:', err);
     }

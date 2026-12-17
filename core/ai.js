@@ -985,6 +985,61 @@ async function generateBigOrderHype({
   };
 }
 
+/**
+ * Generates a short collectible 2-4 word VIP title for a buyer's /card (e.g. "Midnight Robux Hunter").
+ */
+async function generateBuyerTitle({
+  username = 'Customer',
+  totalOrders = 0,
+  totalRobux = 0,
+  totalSpent = 0,
+  totalTips = 0,
+  expressOrders = 0,
+  nightOrders = 0,
+  favoriteCategory = 'Roblox',
+  rankName = 'NEWCOMER',
+} = {}) {
+  if (isLLMAvailable() && totalOrders > 0) {
+    const prompt =
+      `Create a cool, short, collectible 2-to-4 word RPG/VIP title for a gaming shop customer card (no emojis, no quotes, Title Case).\n` +
+      `Stats:\n` +
+      `- Username: ${username}\n` +
+      `- Rank: ${rankName}\n` +
+      `- Completed Orders: ${totalOrders}\n` +
+      `- Total Robux: ${totalRobux.toLocaleString()} R$\n` +
+      `- Total Spent: ${CURRENCY}${Number(totalSpent || 0).toLocaleString()}\n` +
+      `- Favorite Category: ${favoriteCategory}\n` +
+      `- Express Orders: ${expressOrders} | Late-Night Orders: ${nightOrders} | Tips: ${CURRENCY}${totalTips}\n\n` +
+      `Examples: "Midnight Robux Hunter", "Express Lane Legend", "Crimson Vault Patron", "Diamond Pass Tactician".\n` +
+      `Reply with ONLY the 2-4 word title.`;
+
+    const llm = await generateTextWithLLM(prompt, { maxTokens: 32, timeout: 8000, temperature: 0.9 });
+    if (llm && llm.text) {
+      const clean = llm.text.replace(/["'`*#\n\r]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 38);
+      if (clean.length >= 4) return { title: clean, engine: llm.engine };
+    }
+  }
+
+  // Deterministic smart title pool based on buyer habits
+  const pool = [];
+  if (totalOrders === 0) {
+    pool.push('Future VIP Collector', 'Fresh Vault Explorer', 'Rising Revéux Rookie');
+  } else {
+    if (totalSpent >= 7500 || totalRobux >= 10000) pool.push('Crimson Vault Whale', 'Grand Robux Monarch', 'Supreme High Roller');
+    if (nightOrders >= 2) pool.push('Midnight Robux Hunter', 'After-Hours Regular', 'Night-Shift Collector');
+    if (expressOrders >= 2) pool.push('Express Lane Sprinter', 'Fast-Track VIP', 'Priority Drop Regular');
+    if (totalTips >= 20) pool.push('Generous Guild Patron', 'Golden Tip Supporter');
+    if (/mobile legends/i.test(favoriteCategory)) pool.push('Land of Dawn Patron', 'Mythic Diamond Collector');
+    if (/honor of kings/i.test(favoriteCategory)) pool.push('Gorge Token Strategist');
+    if (/call of duty/i.test(favoriteCategory)) pool.push('Tactical CP Specialist');
+    if (totalOrders >= 5) pool.push('Certified Revéux Regular', 'Trusted Guild Veteran', 'Verified Shop Legend');
+    else pool.push('Verified Revéux Buyer', 'Rising Vault Member', 'Smart Drop Shopper');
+  }
+
+  const pick = pool[Math.floor(Math.random() * pool.length)];
+  return { title: pick, engine: 'Smart Title' };
+}
+
 module.exports = {
   isLLMAvailable,
   fetchFullTicketTranscript,
@@ -993,6 +1048,7 @@ module.exports = {
   generateAnnouncement,
   answerShopConcierge,
   generateBigOrderHype,
+  generateBuyerTitle,
   extractShopMathHints,
   getTextEmbedding,
   cosineSimilarity,
