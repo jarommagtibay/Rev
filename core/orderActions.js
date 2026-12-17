@@ -404,6 +404,13 @@ async function markSentUnlocked(message, channel, guild, user, proof, opts = {})
     })
   );
 
+  // Celebratory AI hype shoutout for big orders (non-blocking)
+  if (entry) {
+    try {
+      require('../features/concierge').maybePostBigOrderHype(entry, guild, channel).catch(() => {});
+    } catch {}
+  }
+
   // Move everyone else up
   await refreshQueue(guild);
   return isSplit ? { partial: false, finalOfSplit: true, part: source, partAmount: finalPartAmount } : {};

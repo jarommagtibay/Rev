@@ -1,7 +1,7 @@
 // Saved data (stock, rate, queue, shop status) stored in data.json
 const fs = require('fs');
 const path = require('path');
-const { CURRENCY } = require('../config');
+const { CURRENCY, ASK_CHANNEL_ID, HYPE_CHANNEL_ID, BIG_ORDER_MIN_PHP, BIG_ORDER_MIN_ROBUX } = require('../config');
 
 const DATA_FILE = path.join(__dirname, '..', 'data.json');
 const TEMP_FILE = DATA_FILE + '.tmp';
@@ -57,6 +57,7 @@ function loadData() {
             Object.keys(d.subSellerBalances || {}).length === 0
           ? Math.max(0, d.subSellerStock)
           : 0,
+      concierge: d.concierge && typeof d.concierge === 'object' ? d.concierge : {},
     };
   } catch (err) {
     // If data.json exists but is broken, keep a copy so it is not overwritten and lost
@@ -105,6 +106,7 @@ function loadData() {
       subSellerOrders: {},
       subSellerBalances: {},
       subSellerPoolStock: 0,
+      concierge: {},
     };
   }
 }
@@ -587,6 +589,29 @@ function deductSubSellerStock(amount, subSellerId = null) {
   return true;
 }
 
+function getConciergeConfig() {
+  const c = data.concierge && typeof data.concierge === 'object' ? data.concierge : {};
+  return {
+    askChannelId: c.askChannelId !== undefined ? c.askChannelId : ASK_CHANNEL_ID || null,
+    hypeChannelId: c.hypeChannelId !== undefined ? c.hypeChannelId : HYPE_CHANNEL_ID || null,
+    askMode: c.askMode === 'mention' ? 'mention' : 'all',
+    ticketAutoReply: c.ticketAutoReply !== false,
+    bigOrderHype: c.bigOrderHype !== false,
+    bigOrderMinPhp: typeof c.bigOrderMinPhp === 'number' && c.bigOrderMinPhp > 0 ? c.bigOrderMinPhp : BIG_ORDER_MIN_PHP,
+    bigOrderMinRobux:
+      typeof c.bigOrderMinRobux === 'number' && c.bigOrderMinRobux > 0 ? c.bigOrderMinRobux : BIG_ORDER_MIN_ROBUX,
+    persona: ['friendly', 'hype', 'chill'].includes(c.persona) ? c.persona : 'friendly',
+  };
+}
+
+function updateConciergeConfig(patch = {}) {
+  if (!data.concierge || typeof data.concierge !== 'object') data.concierge = {};
+  const next = { ...getConciergeConfig(), ...patch };
+  data.concierge = next;
+  saveData();
+  return next;
+}
+
 recomputeSubSellerStock();
 
 module.exports = {
@@ -624,4 +649,6 @@ module.exports = {
   setSubSellerBalance,
   setSubSellerPoolStock,
   deductSubSellerStock,
+  getConciergeConfig,
+  updateConciergeConfig,
 };

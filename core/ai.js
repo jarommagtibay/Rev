@@ -5,7 +5,7 @@ function isLLMAvailable() {
   return Boolean(GEMINI_API_KEY || OPENAI_API_KEY);
 }
 
-async function generateTextWithLLM(prompt, { maxTokens = 500, timeout = 20000 } = {}) {
+async function generateTextWithLLM(prompt, { maxTokens = 500, timeout = 20000, temperature = 0.2 } = {}) {
   if (!isLLMAvailable()) return null;
 
   if (GEMINI_API_KEY) {
@@ -20,7 +20,7 @@ async function generateTextWithLLM(prompt, { maxTokens = 500, timeout = 20000 } 
           signal: AbortSignal.timeout(timeout),
           body: JSON.stringify({
             contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: { temperature: 0.2, maxOutputTokens: maxTokens },
+            generationConfig: { temperature, maxOutputTokens: maxTokens },
           }),
         });
         if (res.ok) {
@@ -45,7 +45,7 @@ async function generateTextWithLLM(prompt, { maxTokens = 500, timeout = 20000 } 
         signal: AbortSignal.timeout(timeout),
         body: JSON.stringify({
           model: 'gpt-4o-mini',
-          temperature: 0.2,
+          temperature,
           max_tokens: maxTokens,
           messages: [{ role: 'user', content: prompt }],
         }),
@@ -564,12 +564,436 @@ async function generateAnnouncement({ topic, rate, stock }) {
   return { title, body, engine: 'Smart Template' };
 }
 
+/**
+ * Extracts exact verified shop math from a buyer's question (budget -> Robux/packages, Robux -> PHP & 30% tax).
+ * Used both to ground the LLM (preventing math hallucinations) and to power the rule-based fallback.
+ */
+function extractShopMathHints(question, shopContext = {}) {
+  const q = String(question || '');
+  const rate = Number(shopContext.rate) || 0;
+  const totalRobux = Number(shopContext.totalRobux) || 0;
+  const hints = {
+    budgetPhp: null,
+    budgetRobux: null,
+    requestedRobux: null,
+    requestedPricePhp: null,
+    taxGrossRobux: null,
+    matchingGames: [],
+    matchingGiftCards: [],
+  };
+
+  // Detect budget in pesos (e.g. "₱300", "300 pesos", "php 300", "budget is 300", "300php", "300 petot")
+  const budgetMatch =
+    q.match(/(?:₱|php|p)\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)/i) ||
+    q.match(/([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)\s*(?:pesos?|php|petot)\b/i) ||
+    q.match(/\b(?:budget|got|have|with|for)\s+(?:₱|php\s*)?([0-9]+(?:,[0-9]{3})*)\b(?!\s*(?:r\$|rbx|robux|diamonds?|dias|tokens?|cp))/i);
+
+  if (budgetMatch) {
+    const val = parseFloat(budgetMatch[1].replace(/,/g, ''));
+    if (Number.isFinite(val) && val >= 1 && val <= 1000000) {
+      hints.budgetPhp = val;
+      if (rate > 0) {
+        hints.budgetRobux = Math.floor((val * 100) / rate);
+      }
+      const games = Array.isArray(shopContext.games) ? shopContext.games : [];
+      for (const g of games) {
+        const affordable = (g.packages || []).filter((p) => Number(p.price) <= val);
+        if (affordable.length > 0) {
+          const best = affordable.slice().sort((a, b) => b.price - a.price)[0];
+          hints.matchingGames.push({ game: g.name, label: best.label, price: best.price });
+        }
+      }
+      const cards = Array.isArray(shopContext.giftCards) ? shopContext.giftCards : [];
+      for (const c of cards) {
+        if (Number(c.price) <= val) {
+          hints.matchingGiftCards.push({ name: c.name, price: c.price });
+        }
+      }
+    }
+  }
+
+  // Detect Robux amount (e.g. "1000 robux", "1k rbx", "500 r$", "2.5k robux")
+  const rbxMatch = q.match(/([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)\s*(k)?\s*(?:robux|rbx|r\$)\b/i);
+  if (rbxMatch) {
+    let amt = parseFloat(rbxMatch[1].replace(/,/g, ''));
+    if (rbxMatch[2]) amt *= 1000;
+    amt = Math.floor(amt);
+    if (Number.isFinite(amt) && amt >= 1 && amt <= 10000000) {
+      hints.requestedRobux = amt;
+      if (rate > 0) {
+        hints.requestedPricePhp = Math.round((amt * rate) / 100);
+      }
+      hints.taxGrossRobux = Math.ceil(amt / 0.7);
+    }
+  } else if (hints.budgetRobux && hints.budgetRobux > 0) {
+    hints.taxGrossRobux = Math.ceil(hints.budgetRobux / 0.7);
+  }
+
+  // Detect standalone "tax" number if user didn't write "robux" (e.g. "tax for 500?")
+  if (!hints.requestedRobux && /(?:tax|gamepass|gross|30%)/i.test(q)) {
+    const numMatch = q.match(/\b([0-9]+(?:,[0-9]{3})*)\b/);
+    if (numMatch) {
+      const amt = parseInt(numMatch[1].replace(/,/g, ''), 10);
+      if (Number.isFinite(amt) && amt >= 10 && amt <= 1000000 && amt !== hints.budgetPhp) {
+        hints.requestedRobux = amt;
+        if (rate > 0) hints.requestedPricePhp = Math.round((amt * rate) / 100);
+        hints.taxGrossRobux = Math.ceil(amt / 0.7);
+      }
+    }
+  }
+
+  if (hints.requestedRobux && totalRobux > 0) {
+    hints.inStockForRequest = hints.requestedRobux <= totalRobux;
+  }
+
+  return hints;
+}
+
+function formatCatalogSummary(shopContext = {}) {
+  const games = Array.isArray(shopContext.games) ? shopContext.games : [];
+  const gameLines = games.map((g) => {
+    const pkgs = (g.packages || []);
+    if (pkgs.length === 0) return `- ${g.name}: no packages`;
+    const minP = Math.min(...pkgs.map((p) => p.price));
+    const maxP = Math.max(...pkgs.map((p) => p.price));
+    const sample = pkgs
+      .slice(0, 8)
+      .map((p) => `${p.label} (${CURRENCY}${p.price})`)
+      .join(', ');
+    return `- ${g.name} (${g.currency}, ${CURRENCY}${minP}–${CURRENCY}${maxP}${g.note ? `; Note: ${g.note}` : ''}): ${sample}${pkgs.length > 8 ? ` (+${pkgs.length - 8} more)` : ''}`;
+  });
+
+  const cards = Array.isArray(shopContext.giftCards) ? shopContext.giftCards : [];
+  const cardLines =
+    cards.length > 0
+      ? cards.map((c) => `- ${c.name}: ${CURRENCY}${c.price}${c.stock != null ? ` (${c.stock} left)` : ''}`).join('\n')
+      : '- None listed right now';
+
+  return { gameLines: gameLines.join('\n'), cardLines };
+}
+
+/**
+ * Smart Shop Concierge ("Rev"): answers buyer questions in #ask-rev, /ask, or inside tickets.
+ * Returns { reply, suggestedRobuxAmount, recommendedAction, engine }.
+ */
+async function answerShopConcierge({
+  question,
+  authorName = 'Customer',
+  shopContext = {},
+  ticketContext = null,
+  history = [],
+  persona = 'friendly',
+} = {}) {
+  const cleanQ = String(question || '').trim();
+  const hints = extractShopMathHints(cleanQ, shopContext);
+  const rate = Number(shopContext.rate) || 0;
+  const totalRobux = Number(shopContext.totalRobux) || 0;
+  const shopRobux = Number(shopContext.shopRobux) || 0;
+  const subRobux = Number(shopContext.subSellerRobux) || 0;
+  const queueCount = Number(shopContext.queueCount) || 0;
+  const avgEta = Number(shopContext.avgEta) || 20;
+  const expressFee = Number(shopContext.expressFee) || 15;
+  const shopOpen = shopContext.shopOpen !== false;
+  const flashDrop = shopContext.activeFlashDrop || null;
+  const publicPromos = Array.isArray(shopContext.publicPromos) ? shopContext.publicPromos : [];
+  const payees = Array.isArray(shopContext.payees) ? shopContext.payees : [];
+  const buyMention = shopContext.buyChannelMention || 'the buy channel';
+
+  const suggestedRobuxAmount =
+    hints.requestedRobux && hints.requestedRobux >= 1
+      ? hints.requestedRobux
+      : hints.budgetRobux && hints.budgetRobux >= 1
+      ? hints.budgetRobux
+      : null;
+
+  const personaTone =
+    persona === 'hype'
+      ? 'energetic, warm, hyped shop buddy (use a couple fitting emojis, lively Filipino-friendly English/Taglish vibe when appropriate)'
+      : persona === 'chill'
+      ? 'calm, concise, helpful, no-fluff shop assistant'
+      : 'warm, friendly, trustworthy Philippine shop concierge (clear English, light natural friendliness)';
+
+  if (isLLMAvailable()) {
+    const { gameLines, cardLines } = formatCatalogSummary(shopContext);
+
+    const mathLines = [];
+    if (hints.budgetPhp != null) {
+      mathLines.push(`- Buyer mentioned budget: ${CURRENCY}${hints.budgetPhp.toLocaleString()}`);
+      if (hints.budgetRobux != null) {
+        mathLines.push(
+          `- Exact Robux for ${CURRENCY}${hints.budgetPhp}: ${hints.budgetRobux.toLocaleString()} Robux at current rate (${CURRENCY}${rate}/100 R$)`
+        );
+      }
+      if (hints.matchingGames.length > 0) {
+        mathLines.push(
+          `- Top game packages within ${CURRENCY}${hints.budgetPhp}: ${hints.matchingGames
+            .map((m) => `${m.game} ${m.label} (${CURRENCY}${m.price})`)
+            .join(', ')}`
+        );
+      }
+      if (hints.matchingGiftCards.length > 0) {
+        mathLines.push(
+          `- Gift cards within ${CURRENCY}${hints.budgetPhp}: ${hints.matchingGiftCards
+            .map((c) => `${c.name} (${CURRENCY}${c.price})`)
+            .join(', ')}`
+        );
+      }
+    }
+    if (hints.requestedRobux != null) {
+      mathLines.push(
+        `- Buyer mentioned Robux amount: ${hints.requestedRobux.toLocaleString()} R$` +
+          (hints.requestedPricePhp != null ? ` -> Exact price: ${CURRENCY}${hints.requestedPricePhp.toLocaleString()}` : '') +
+          ` | In stock right now: ${hints.requestedRobux <= totalRobux ? 'YES' : `NO (available: ${totalRobux.toLocaleString()} R$)`}`
+      );
+    }
+    if (hints.taxGrossRobux != null) {
+      const targetNet = hints.requestedRobux || hints.budgetRobux;
+      mathLines.push(
+        `- Roblox 30% Gamepass Tax Math: To receive ${targetNet.toLocaleString()} Robux net, a gamepass must be priced at ${hints.taxGrossRobux.toLocaleString()} Robux (because Roblox takes 30%, leaving 70%).`
+      );
+    }
+
+    const historyText =
+      Array.isArray(history) && history.length > 0
+        ? history
+            .slice(-4)
+            .map((h) => `${h.role === 'assistant' ? 'Rev' : authorName}: ${String(h.text || '').slice(0, 260)}`)
+            .join('\n')
+        : '';
+
+    const ticketBlock = ticketContext
+      ? `\nActive Ticket Context (ONLY for this ticket's buyer):\n` +
+        `- Order ID: #${ticketContext.orderId || 'N/A'}\n` +
+        `- Product: ${ticketContext.productText || 'N/A'}\n` +
+        `- Order Total: ${CURRENCY}${Number(ticketContext.price || 0).toFixed(2)}\n` +
+        `- Tracked Paid So Far: ${CURRENCY}${Number(ticketContext.amountPaid || 0).toFixed(2)}\n` +
+        `- Stage: ${ticketContext.stage || 'open'} | Marked Paid: ${ticketContext.isPaid ? 'Yes' : 'No'} | On Hold: ${
+          ticketContext.onHold ? 'Yes' : 'No'
+        }\n` +
+        `- Queue Position: ${ticketContext.positionText || 'Active'}\n`
+      : '';
+
+    const prompt =
+      `You are "Rev", the AI Shop Concierge for **Revéux**, a trusted Philippine Robux, Roblox Gift Card, and Mobile Game Credits (MLBB, HOK, CODM) Discord shop.\n` +
+      `Persona: ${personaTone}.\n\n` +
+      `LIVE SHOP STATE (use ONLY these facts — NEVER invent prices, stock, promos, or policies):\n` +
+      `- Shop Status: ${shopOpen ? 'OPEN' : 'CLOSED'}\n` +
+      `- Robux Rate: ${rate > 0 ? `${CURRENCY}${rate} per 100 Robux` : 'Not set yet'}\n` +
+      `- Total Available Robux Stock: ${totalRobux.toLocaleString()} R$ (Shop: ${shopRobux.toLocaleString()} R$, Sub-Seller Pool: ${subRobux.toLocaleString()} R$)\n` +
+      `- Active Queue: ${queueCount} order(s) in line | Avg Delivery ETA: ~${avgEta} mins\n` +
+      `- Express Priority Pass: +${CURRENCY}${expressFee} (puts ticket at #1 in queue)\n` +
+      `- Accepted Payments: ${payees.length ? payees.join(', ') : 'GCash / Maya'} (via QR/number inside ticket; split/partial transfers supported; "No receipt = no process!")\n` +
+      `- Refund Policy: Force refunds deduct 20% of the total.\n` +
+      `- Loyalty Club: Every 5 completed orders unlocks loyalty rewards (/history to check).\n` +
+      `- Active Flash Drop: ${
+        flashDrop
+          ? `YES — ${flashDrop.remaining.toLocaleString()} R$ left at ${CURRENCY}${flashDrop.rate}/100 R$ (ends <t:${Math.floor(
+              flashDrop.endsAt / 1000
+            )}:R>)`
+          : 'None active right now'
+      }\n` +
+      `- Public Promo Codes: ${
+        publicPromos.length > 0
+          ? publicPromos.map((p) => `${p.code} (${p.type === 'percent' ? `${p.value}% off` : `${CURRENCY}${p.value} off`})`).join(', ')
+          : 'None publicly active'
+      }\n` +
+      `- Buy Channel: ${buyMention} (or /calc to compute prices, /prices for full menu, /stock for live stock)\n\n` +
+      `GAME TOP-UP CATALOG:\n${gameLines}\n\n` +
+      `ROBLOX GIFT CARDS:\n${cardLines}\n` +
+      (mathLines.length ? `\nVERIFIED EXACT CALCULATIONS FOR THIS QUESTION (trust these numbers):\n${mathLines.join('\n')}\n` : '') +
+      ticketBlock +
+      (historyText ? `\nRecent Conversation:\n${historyText}\n` : '') +
+      `\nRULES:\n` +
+      `1. Keep replies crisp, scannable, and Discord-friendly (under 900 chars, use bullet points where helpful).\n` +
+      `2. If the user asks about gamepass tax, explain Roblox takes 30% (seller receives 70%), give the exact gross price (net ÷ 0.7 rounded up) if a number was mentioned, and remind them staff confirms exact tax coverage/instructions inside the ticket.\n` +
+      `3. Never reveal staff-only internals, private promo codes, other buyers' info, or promise freebies/discounts not listed above. Never claim payment is confirmed.\n` +
+      `4. End with a helpful next step (e.g. head to ${buyMention} or click the button below) when relevant.\n` +
+      `5. If the user writes in Tagalog/Taglish, respond naturally in matching Taglish/English.\n\n` +
+      `Buyer (${authorName}) asks: "${cleanQ}"`;
+
+    const llm = await generateTextWithLLM(prompt, { maxTokens: 450, timeout: 15000, temperature: 0.45 });
+    if (llm && llm.text) {
+      return {
+        reply: llm.text.slice(0, 1800),
+        suggestedRobuxAmount,
+        engine: llm.engine,
+      };
+    }
+  }
+
+  // Smart deterministic fallback when no LLM API key is configured
+  const qLower = cleanQ.toLowerCase();
+  const lines = [];
+
+  if (ticketContext && /(status|where|queue|eta|how long|paid|balance|remaining|hold|my order)/i.test(qLower)) {
+    const total = Number(ticketContext.price) || 0;
+    const paid = Number(ticketContext.amountPaid) || 0;
+    const rem = Math.max(0, total - paid);
+    lines.push(`Here's your live update for **#${ticketContext.orderId || 'Order'}** (${ticketContext.productText || 'Order'}):`);
+    lines.push(`• **Stage:** \`${ticketContext.stage || 'open'}\`${ticketContext.onHold ? ' *(On Hold)*' : ''}`);
+    lines.push(`• **Queue:** ${ticketContext.positionText || 'Active'} *(Avg ETA ~${avgEta} mins)*`);
+    lines.push(
+      ticketContext.isPaid
+        ? `• **Payment:** ✅ Confirmed received`
+        : paid > 0 && rem > 0.01
+        ? `• **Payment:** Paid **${CURRENCY}${paid.toFixed(2)}** / **${CURRENCY}${total.toFixed(2)}** — **${CURRENCY}${rem.toFixed(2)}** remaining`
+        : `• **Payment:** Waiting on **${CURRENCY}${total.toFixed(2)}** + receipt screenshot`
+    );
+  } else if (hints.budgetPhp != null) {
+    lines.push(`With **${CURRENCY}${hints.budgetPhp.toLocaleString()}**, here's what you can grab right now:`);
+    if (rate > 0 && hints.budgetRobux > 0) {
+      const stockTag =
+        hints.budgetRobux <= totalRobux
+          ? '✅ in stock'
+          : `⚠️ exceeds current ${totalRobux.toLocaleString()} R$ free stock`;
+      lines.push(`• **Robux:** **${hints.budgetRobux.toLocaleString()} Robux** *(at ${CURRENCY}${rate}/100 R$ • ${stockTag})*`);
+    }
+    for (const m of hints.matchingGames.slice(0, 3)) {
+      lines.push(`• **${m.game}:** ${m.label} (**${CURRENCY}${m.price}**)`);
+    }
+    for (const c of hints.matchingGiftCards.slice(0, 2)) {
+      lines.push(`• **Gift Card:** ${c.name} (**${CURRENCY}${c.price}**)`);
+    }
+    if (lines.length === 1) {
+      lines.push(`• Try \`/prices\` or \`/calc price:${hints.budgetPhp}\` to explore all packages!`);
+    }
+  } else if (/(tax|gamepass|30%|70%|gross|after tax)/i.test(qLower)) {
+    lines.push(`**How Roblox Gamepass 30% Tax Works:**`);
+    lines.push(`• Roblox automatically takes a **30%** marketplace fee on Gamepasses, so the recipient gets **70%** of the listed price.`);
+    if (hints.requestedRobux && hints.taxGrossRobux) {
+      lines.push(
+        `• To receive **${hints.requestedRobux.toLocaleString()} R$ net**, set your Gamepass price to **${hints.taxGrossRobux.toLocaleString()} R$**` +
+          (hints.requestedPricePhp != null ? ` *(Order cost: **${CURRENCY}${hints.requestedPricePhp.toLocaleString()}**)*` : '') +
+          `.`
+      );
+    } else {
+      lines.push(`• Formula: \`Listed Price = ceil(Desired Robux ÷ 0.7)\` *(e.g. 1,000 R$ net → 1,429 R$ pass)*.`);
+    }
+    lines.push(`• Staff will confirm your exact Gamepass instructions once you open a ticket in ${buyMention}.`);
+  } else if (hints.requestedRobux != null && rate > 0) {
+    lines.push(
+      `**${hints.requestedRobux.toLocaleString()} Robux** costs **${CURRENCY}${hints.requestedPricePhp.toLocaleString()}** *(at **${CURRENCY}${rate}/100 R$**)*.`
+    );
+    lines.push(
+      hints.requestedRobux <= totalRobux
+        ? `• **Stock:** ✅ Available right now (**${totalRobux.toLocaleString()} R$** free)`
+        : `• **Stock:** ⚠️ Only **${totalRobux.toLocaleString()} R$** free right now`
+    );
+    lines.push(`• **30% Tax Check:** To net ${hints.requestedRobux.toLocaleString()} R$, gamepass price is **${hints.taxGrossRobux.toLocaleString()} R$**.`);
+  } else if (/(pay|gcash|maya|qr|receipt|refund|split|partial)/i.test(qLower)) {
+    lines.push(`**Payment & Receipt Guide:**`);
+    lines.push(`• **Methods:** ${payees.length ? payees.join(', ') : 'GCash / Maya'} — tap a **Pay** button inside your ticket for the QR & 1-tap number.`);
+    lines.push(`• **Receipts:** Upload your screenshot inside the ticket (**No receipt = no process!**). Split transfers are auto-summed.`);
+    lines.push(`• **Refund Rule:** Force refunds have a **20% deduction**.`);
+  } else if (/(express|fast|queue|eta|long|wait|open|close)/i.test(qLower)) {
+    lines.push(
+      `• **Shop Status:** ${shopOpen ? '🟢 **OPEN**' : '🔴 **CLOSED**'} • **Queue:** ${queueCount} in line *(Avg ETA ~**${avgEta} mins**)*`
+    );
+    lines.push(`• **Express Priority:** Add **+${CURRENCY}${expressFee}** when ordering to jump straight to **#1 ⚡ EXPRESS**!`);
+  } else if (/(stock|rate|price|how much|magkano|ml|mobile legends|hok|honor|codm|gift ?card|promo|flash)/i.test(qLower)) {
+    lines.push(
+      `• **Robux:** **${totalRobux.toLocaleString()} R$** available at **${CURRENCY}${rate}/100 R$**` +
+        (flashDrop ? ` *(⚡ Flash Drop active: ${CURRENCY}${flashDrop.rate}/100 R$!)*` : '')
+    );
+    lines.push(`• **Games & Gift Cards:** Mobile Legends, Honor of Kings, CODM & Roblox Gift Cards — run \`/prices\` to see every tier.`);
+    if (publicPromos.length > 0) {
+      lines.push(
+        `• **Public Promos:** ${publicPromos
+          .map((p) => `\`${p.code}\` (${p.type === 'percent' ? `${p.value}% off` : `${CURRENCY}${p.value} off`})`)
+          .join(', ')}`
+      );
+    }
+  } else {
+    lines.push(`Hey ${authorName}! I'm **Rev**, the Revéux shop assistant.`);
+    lines.push(
+      `• **Live Status:** ${shopOpen ? '🟢 Open' : '🔴 Closed'} • **${totalRobux.toLocaleString()} R$** in stock at **${CURRENCY}${rate}/100 R$** • **${queueCount}** in queue *(~${avgEta}m ETA)*`
+    );
+    lines.push(
+      `• Try asking me things like *"What can ${CURRENCY}300 get me?"*, *"How much is 1,000 Robux?"*, *"How does gamepass tax work?"*, or head to ${buyMention} to order!`
+    );
+  }
+
+  return {
+    reply: lines.join('\n'),
+    suggestedRobuxAmount,
+    engine: 'Smart Concierge',
+  };
+}
+
+/**
+ * Generates a celebratory AI hype shoutout for big delivered orders.
+ * Returns { title, message, tier, engine }.
+ */
+async function generateBigOrderHype({
+  orderId,
+  userId,
+  productText,
+  amount = 0,
+  price = 0,
+  isExpress = false,
+  isFlashDrop = false,
+} = {}) {
+  const numPrice = Number(price) || 0;
+  const numAmt = Number(amount) || 0;
+
+  let tier = '🔥 BIG ORDER DELIVERED';
+  if (numPrice >= 2000 || numAmt >= 5000) tier = '👑 WHALE DROP DELIVERED';
+  else if (numPrice >= 1000 || numAmt >= 2000) tier = '💎 MEGA ORDER DELIVERED';
+
+  if (isLLMAvailable()) {
+    const prompt =
+      `Write a short, hype, celebratory Discord shoutout for a big order just delivered at **Revéux Shop** (Philippine Robux & game credits store).\n` +
+      `Order Details:\n` +
+      `- Buyer mention: <@${userId}>\n` +
+      `- Item: ${productText}\n` +
+      `- Order Value: ${CURRENCY}${numPrice.toLocaleString()}\n` +
+      `- Extras: ${[isExpress ? 'Express Priority ⚡' : '', isFlashDrop ? 'Flash Drop ⚡' : ''].filter(Boolean).join(', ') || 'Standard'}\n\n` +
+      `Respond with ONLY valid JSON (no markdown fences):\n` +
+      `{\n` +
+      `  "title": "Short punchy title with 1-2 emojis (max 65 chars)",\n` +
+      `  "message": "1-2 energetic, friendly sentences thanking <@${userId}> and hyping up the delivery (must include <@${userId}>, do NOT expose any Roblox username, max 240 chars)"\n` +
+      `}`;
+
+    const llm = await generateTextWithLLM(prompt, { maxTokens: 180, timeout: 10000, temperature: 0.8 });
+    if (llm && llm.text) {
+      try {
+        const cleaned = llm.text
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+        const parsed = JSON.parse(cleaned);
+        if (parsed && typeof parsed.message === 'string' && parsed.message.trim()) {
+          return {
+            title: String(parsed.title || tier).trim().slice(0, 80),
+            message: parsed.message.trim().slice(0, 350),
+            tier,
+            engine: llm.engine,
+          };
+        }
+      } catch {
+        // fall through to template
+      }
+    }
+  }
+
+  const tag = isExpress ? ' at **Express speed** ⚡' : isFlashDrop ? ' from the **Flash Drop** 🔥' : '';
+  return {
+    title: tier,
+    message: `Huge shoutout to <@${userId}> for locking in **${productText}** (**${CURRENCY}${numPrice.toLocaleString()}**)${tag}! Thanks for trusting Revéux — enjoy! 🚀`,
+    tier,
+    engine: 'Smart Hype',
+  };
+}
+
 module.exports = {
   isLLMAvailable,
   fetchFullTicketTranscript,
   summarizeTicketHandoff,
   analyzeTicketForCopilot,
   generateAnnouncement,
+  answerShopConcierge,
+  generateBigOrderHype,
+  extractShopMathHints,
   getTextEmbedding,
   cosineSimilarity,
   localSemanticScore,
