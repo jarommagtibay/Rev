@@ -1,6 +1,6 @@
 // /c -> Robux calculator for everyone. Only the person who used it can see the answer.
 // Give robux = see the price. Give price = see how much Robux you get.
-// Wording is in messages.js (calculator section)
+// Automatically uses live sub-seller rates (+₱2 markup) & auto-overflow splits when shop stock is OFF or 0.
 const {
   ActionRowBuilder,
   ButtonBuilder,
@@ -10,9 +10,23 @@ const {
 } = require('discord.js');
 const { CURRENCY, COLOR } = require('../config');
 const M = require('../messages');
-const { data, formatPrice } = require('../core/data');
+const {
+  data,
+  robuxPrice,
+  formatPrice,
+  formatPeso,
+  getSubSellerListings,
+  buildSubSellerAllocationPlan,
+  computeRobuxForBudgetViaSubSellers,
+} = require('../core/data');
 const { EPHEMERAL, fill, parseOrderAmount } = require('../core/helpers');
-const { totalAvailableRobux, reservedStock, reservedSubSellerStock } = require('../core/queue');
+const {
+  availableStock,
+  availableSubSellerStock,
+  totalAvailableRobux,
+  reservedStock,
+  reservedSubSellerStock,
+} = require('../core/queue');
 const { showForm } = require('./buy');
 
 const commands = [
@@ -30,10 +44,33 @@ const commands = [
     ),
 ];
 
+function formatSliceLines(slices, shopAmount = 0) {
+  const lines = [];
+  if (shopAmount > 0 && data.rate > 0) {
+    lines.push(
+      `• **Shop Stock:** **${shopAmount.toLocaleString()} R$** (${CURRENCY}${data.rate}/100 R$ = **${formatPrice(shopAmount)}**)`
+    );
+  }
+  for (const s of slices || []) {
+    const who = s.sellerId ? `<@${s.sellerId}>` : s.sellerName;
+    lines.push(
+      `• ${who}: **${s.amount.toLocaleString()} R$** (${CURRENCY}${s.customerRate}/100 R$ = **${formatPeso(s.customerPrice)}**)`
+    );
+  }
+  return lines;
+}
+
 async function runCalc(interaction) {
   const T = M.calculator;
 
-  if (data.rate <= 0) {
+  const availShop = availableStock();
+  const availSub = availableSubSellerStock();
+  const shopEnabled = data.shopStockEnabled !== false;
+  const shopActive = shopEnabled && availShop > 0 && data.rate > 0;
+  const subListings = getSubSellerListings().filter((s) => s.available > 0 && s.customerRate != null);
+  const lowestSubRate = subListings.length > 0 ? subListings[0].customerRate : null;
+
+  if (data.rate <= 0 && lowestSubRate == null) {
     return interaction.reply({ content: fill(T.noRate), flags: EPHEMERAL });
   }
 
@@ -45,19 +82,91 @@ async function runCalc(interaction) {
     return interaction.reply({ content: fill(T.usage), flags: EPHEMERAL });
   }
 
-  // Same calculation the order forms use, so the answer matches a real order
-  const parsed = parseOrderAmount(
-    robux !== null ? String(robux) : '',
-    price !== null ? String(price) : ''
-  );
-  if (parsed.error) {
-    return interaction.reply({ content: parsed.error, flags: EPHEMERAL });
+  let amount = 0;
+  let priceDisplay = '';
+  let rateDisplay = '';
+  let breakdownLines = [];
+  let sourceNote = '';
+
+  if (!shopActive) {
+    // Shop stock is OFF or 0 -> quote directly from live sub-seller rates (+₱2 markup) with auto-overflow
+    sourceNote = !shopEnabled
+      ? '⚠️ *Shop Stock is currently OFF — priced using live Sub-Seller rates*'
+      : '🤝 *Priced using live Sub-Seller rates*';
+
+    if (robux !== null) {
+      amount = robux;
+      const plan = buildSubSellerAllocationPlan(amount, null);
+      if (plan.enough) {
+        priceDisplay = formatPeso(plan.totalCustomerPrice);
+        if (plan.slices.length === 1) {
+          rateDisplay = `${CURRENCY}${plan.slices[0].customerRate} / 100 Robux`;
+        } else {
+          rateDisplay = `Split (from ${CURRENCY}${plan.slices[0].customerRate}/100)`;
+        }
+        breakdownLines = formatSliceLines(plan.slices, 0);
+      } else {
+        const estRate = lowestSubRate != null ? lowestSubRate : data.rate;
+        priceDisplay = formatPeso(Math.round((amount * estRate) / 100));
+        rateDisplay = `${CURRENCY}${estRate} / 100 Robux`;
+      }
+    } else {
+      const budgetPlan = computeRobuxForBudgetViaSubSellers(price);
+      if (budgetPlan.totalRobux > 0) {
+        amount = budgetPlan.totalRobux;
+        priceDisplay = formatPeso(budgetPlan.totalCustomerPrice);
+        if (budgetPlan.slices.length === 1) {
+          rateDisplay = `${CURRENCY}${budgetPlan.slices[0].customerRate} / 100 Robux`;
+        } else {
+          rateDisplay = `Split (from ${CURRENCY}${budgetPlan.slices[0].customerRate}/100)`;
+        }
+        breakdownLines = formatSliceLines(budgetPlan.slices, 0);
+      } else {
+        const estRate = lowestSubRate != null ? lowestSubRate : data.rate;
+        amount = Math.floor((price * 100) / estRate);
+        if (amount < 1) {
+          return interaction.reply({
+            content: `That amount is too small for even 1 Robux at the current rate (${CURRENCY}${estRate}/100 R$).`,
+            flags: EPHEMERAL,
+          });
+        }
+        priceDisplay = formatPeso(price);
+        rateDisplay = `${CURRENCY}${estRate} / 100 Robux`;
+      }
+    }
+  } else {
+    // Shop stock is ON and available -> use shop stock first, overflow to sub-sellers if order exceeds availShop
+    const parsed = parseOrderAmount(
+      robux !== null ? String(robux) : '',
+      price !== null ? String(price) : ''
+    );
+    if (parsed.error) {
+      return interaction.reply({ content: parsed.error, flags: EPHEMERAL });
+    }
+    amount = parsed.amount;
+
+    if (amount <= availShop) {
+      priceDisplay = formatPrice(amount);
+      rateDisplay = `${CURRENCY}${data.rate} / 100 Robux`;
+    } else {
+      const overflowAmt = amount - availShop;
+      const subPlan = buildSubSellerAllocationPlan(overflowAmt, null);
+      if (subPlan.enough) {
+        const combined = robuxPrice(availShop) + subPlan.totalCustomerPrice;
+        priceDisplay = formatPeso(combined);
+        rateDisplay = `Shop + Sub-Seller Split`;
+        breakdownLines = formatSliceLines(subPlan.slices, availShop);
+      } else {
+        priceDisplay = formatPrice(amount);
+        rateDisplay = `${CURRENCY}${data.rate} / 100 Robux`;
+      }
+    }
   }
-  const amount = parsed.amount;
 
   const avail = totalAvailableRobux();
-  const reserved = reservedStock() + reservedSubSellerStock();
-  const totalConfiguredStock = (data.stock || 0) + (data.subSellerStock || 0);
+  const reserved = (shopEnabled ? reservedStock() : 0) + reservedSubSellerStock();
+  const totalConfiguredStock = (shopEnabled ? data.stock || 0 : 0) + (data.subSellerStock || 0);
+
   let availability;
   if (amount <= avail) {
     availability = fill(T.inStock);
@@ -74,19 +183,24 @@ async function runCalc(interaction) {
     .setTitle(fill(T.title))
     .addFields(
       { name: T.robuxLabel, value: `\`\`\`${amount.toLocaleString()} Robux\`\`\``, inline: true },
-      { name: T.priceLabel, value: `\`\`\`${formatPrice(amount)}\`\`\``, inline: true },
-      {
-        name: T.rateLabel,
-        value: `\`\`\`${CURRENCY}${data.rate} / 100 Robux\`\`\``,
-        inline: true,
-      },
+      { name: T.priceLabel, value: `\`\`\`${priceDisplay}\`\`\``, inline: true },
+      { name: T.rateLabel, value: `\`\`\`${rateDisplay}\`\`\``, inline: true },
       { name: T.availabilityLabel, value: availability }
     )
     .setTimestamp();
+
+  if (sourceNote) embed.setDescription(sourceNote);
+  if (breakdownLines.length > 0) {
+    embed.addFields({
+      name: '🤝  Sub-Seller Breakdown',
+      value: breakdownLines.join('\n').slice(0, 1024),
+      inline: false,
+    });
+  }
   if (T.footer) embed.setFooter({ text: T.footer });
 
   const components = [];
-  if (data.shopOpen && amount <= avail) {
+  if (data.shopOpen && amount <= avail && amount >= 1) {
     components.push(
       new ActionRowBuilder().addComponents(
         new ButtonBuilder()
@@ -111,7 +225,8 @@ async function handle(interaction) {
       await interaction.reply({ content: 'Invalid Robux amount.', flags: EPHEMERAL });
       return true;
     }
-    await showForm(interaction, amount);
+    const useSubSeller = data.shopStockEnabled === false || availableStock() <= 0;
+    await showForm(interaction, amount, useSubSeller ? 'auto' : null);
     return true;
   }
   return false;

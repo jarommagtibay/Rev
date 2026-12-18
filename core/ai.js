@@ -568,15 +568,94 @@ async function generateAnnouncement({ topic, rate, stock }) {
  * Extracts exact verified shop math from a buyer's question (budget -> Robux/packages, Robux -> PHP & 30% tax).
  * Used both to ground the LLM (preventing math hallucinations) and to power the rule-based fallback.
  */
+function simulateSubSellerSplitForRobux(amount, listings = [], fallbackRate = 0) {
+  const target = Math.max(0, Math.floor(Number(amount) || 0));
+  const active = (listings || []).filter((s) => s.available > 0 && s.customerRate > 0);
+  if (target <= 0 || active.length === 0) return null;
+
+  let remaining = target;
+  const slices = [];
+  for (const s of active) {
+    if (remaining <= 0) break;
+    const take = Math.min(s.available, remaining);
+    if (take <= 0) continue;
+    const cost = Math.round(((take * s.customerRate) / 100) * 100) / 100;
+    slices.push({
+      username: s.username || 'SubSeller',
+      amount: take,
+      customerRate: s.customerRate,
+      cost,
+    });
+    remaining -= take;
+  }
+
+  if (remaining > 0 && fallbackRate > 0) {
+    slices.push({
+      username: 'Sub-Seller Pool',
+      amount: remaining,
+      customerRate: fallbackRate,
+      cost: Math.round(((remaining * fallbackRate) / 100) * 100) / 100,
+    });
+    remaining = 0;
+  }
+
+  if (remaining > 0 || slices.length === 0) return null;
+  const totalPrice = Math.round(slices.reduce((sum, sl) => sum + sl.cost, 0));
+  const summary = slices
+    .map((sl) => `${sl.amount.toLocaleString()} R$ @ ${CURRENCY}${sl.customerRate}/100 (${sl.username})`)
+    .join(' + ');
+  return { totalPrice, slices, summary };
+}
+
+function simulateSubSellerBudget(budgetPhp, listings = []) {
+  let remainingPhp = Number(budgetPhp) || 0;
+  const active = (listings || []).filter((s) => s.available > 0 && s.customerRate > 0);
+  if (remainingPhp <= 0 || active.length === 0) return null;
+
+  const slices = [];
+  for (const s of active) {
+    if (remainingPhp <= 0) break;
+    const maxAfford = Math.floor((remainingPhp * 100) / s.customerRate);
+    const take = Math.min(s.available, maxAfford);
+    if (take <= 0) continue;
+    const cost = Math.round(((take * s.customerRate) / 100) * 100) / 100;
+    slices.push({
+      username: s.username || 'SubSeller',
+      amount: take,
+      customerRate: s.customerRate,
+      cost,
+    });
+    remainingPhp = Math.max(0, Math.round((remainingPhp - cost) * 100) / 100);
+  }
+
+  const totalRobux = slices.reduce((sum, sl) => sum + sl.amount, 0);
+  if (totalRobux <= 0) return null;
+  const totalPrice = Math.round(slices.reduce((sum, sl) => sum + sl.cost, 0));
+  const summary = slices
+    .map((sl) => `${sl.amount.toLocaleString()} R$ @ ${CURRENCY}${sl.customerRate}/100 (${sl.username})`)
+    .join(' + ');
+  return { totalRobux, totalPrice, slices, summary };
+}
+
 function extractShopMathHints(question, shopContext = {}) {
   const q = String(question || '');
   const rate = Number(shopContext.rate) || 0;
   const totalRobux = Number(shopContext.totalRobux) || 0;
+  const shopRobux = Number(shopContext.shopRobux) || 0;
+  const shopActive = shopContext.shopStockEnabled !== false && shopRobux > 0 && rate > 0;
+  const subListings = Array.isArray(shopContext.subSellerListings) ? shopContext.subSellerListings : [];
+  const lowestSubRate = subListings.length > 0 ? subListings[0].customerRate : null;
+  const effectiveRate = shopActive ? rate : lowestSubRate || rate;
+
   const hints = {
     budgetPhp: null,
     budgetRobux: null,
+    budgetBreakdown: null,
     requestedRobux: null,
     requestedPricePhp: null,
+    requestedBreakdown: null,
+    usingSubSellerRates: !shopActive && lowestSubRate != null,
+    effectiveRate,
     taxGrossRobux: null,
     matchingGames: [],
     matchingGiftCards: [],
@@ -592,8 +671,16 @@ function extractShopMathHints(question, shopContext = {}) {
     const val = parseFloat(budgetMatch[1].replace(/,/g, ''));
     if (Number.isFinite(val) && val >= 1 && val <= 1000000) {
       hints.budgetPhp = val;
-      if (rate > 0) {
-        hints.budgetRobux = Math.floor((val * 100) / rate);
+      if (!shopActive && subListings.length > 0) {
+        const subBud = simulateSubSellerBudget(val, subListings);
+        if (subBud) {
+          hints.budgetRobux = subBud.totalRobux;
+          hints.budgetBreakdown = subBud.summary;
+        } else if (effectiveRate > 0) {
+          hints.budgetRobux = Math.floor((val * 100) / effectiveRate);
+        }
+      } else if (effectiveRate > 0) {
+        hints.budgetRobux = Math.floor((val * 100) / effectiveRate);
       }
       const games = Array.isArray(shopContext.games) ? shopContext.games : [];
       for (const g of games) {
@@ -612,6 +699,33 @@ function extractShopMathHints(question, shopContext = {}) {
     }
   }
 
+  // Helper to price a requested Robux amount using live shop / sub-seller split
+  const priceRobuxAmount = (amt) => {
+    if (shopActive && amt <= shopRobux) {
+      return { price: Math.round((amt * rate) / 100), breakdown: null };
+    }
+    if (shopActive && amt > shopRobux && subListings.length > 0) {
+      const overflow = simulateSubSellerSplitForRobux(amt - shopRobux, subListings, rate);
+      if (overflow) {
+        const shopCost = Math.round((shopRobux * rate) / 100);
+        return {
+          price: shopCost + overflow.totalPrice,
+          breakdown: `${shopRobux.toLocaleString()} R$ @ ${CURRENCY}${rate}/100 (Shop) + ${overflow.summary}`,
+        };
+      }
+    }
+    if (!shopActive && subListings.length > 0) {
+      const subSplit = simulateSubSellerSplitForRobux(amt, subListings, rate);
+      if (subSplit) {
+        return { price: subSplit.totalPrice, breakdown: subSplit.summary };
+      }
+    }
+    if (effectiveRate > 0) {
+      return { price: Math.round((amt * effectiveRate) / 100), breakdown: null };
+    }
+    return { price: null, breakdown: null };
+  };
+
   // Detect Robux amount (e.g. "1000 robux", "1k rbx", "500 r$", "2.5k robux")
   const rbxMatch = q.match(/([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)\s*(k)?\s*(?:robux|rbx|r\$)\b/i);
   if (rbxMatch) {
@@ -620,9 +734,9 @@ function extractShopMathHints(question, shopContext = {}) {
     amt = Math.floor(amt);
     if (Number.isFinite(amt) && amt >= 1 && amt <= 10000000) {
       hints.requestedRobux = amt;
-      if (rate > 0) {
-        hints.requestedPricePhp = Math.round((amt * rate) / 100);
-      }
+      const priced = priceRobuxAmount(amt);
+      hints.requestedPricePhp = priced.price;
+      hints.requestedBreakdown = priced.breakdown;
       hints.taxGrossRobux = Math.ceil(amt / 0.7);
     }
   } else if (hints.budgetRobux && hints.budgetRobux > 0) {
@@ -636,7 +750,9 @@ function extractShopMathHints(question, shopContext = {}) {
       const amt = parseInt(numMatch[1].replace(/,/g, ''), 10);
       if (Number.isFinite(amt) && amt >= 10 && amt <= 1000000 && amt !== hints.budgetPhp) {
         hints.requestedRobux = amt;
-        if (rate > 0) hints.requestedPricePhp = Math.round((amt * rate) / 100);
+        const priced = priceRobuxAmount(amt);
+        hints.requestedPricePhp = priced.price;
+        hints.requestedBreakdown = priced.breakdown;
         hints.taxGrossRobux = Math.ceil(amt / 0.7);
       }
     }
@@ -689,7 +805,24 @@ async function answerShopConcierge({
   const rate = Number(shopContext.rate) || 0;
   const totalRobux = Number(shopContext.totalRobux) || 0;
   const shopRobux = Number(shopContext.shopRobux) || 0;
+  const shopStockEnabled = shopContext.shopStockEnabled !== false;
   const subRobux = Number(shopContext.subSellerRobux) || 0;
+  const subListings = Array.isArray(shopContext.subSellerListings) ? shopContext.subSellerListings : [];
+  const subSellerSummary =
+    subListings.length > 0
+      ? subListings
+          .slice(0, 8)
+          .map((s) => `${s.username}: ${s.available.toLocaleString()} R$ @ ${CURRENCY}${s.customerRate}/100 R$`)
+          .join(' | ')
+      : 'None listed';
+  const displayRateText =
+    shopStockEnabled && shopRobux > 0 && rate > 0
+      ? `${CURRENCY}${rate}/100 R$`
+      : subListings.length > 0
+      ? `from ${CURRENCY}${subListings[0].customerRate}/100 R$ (Sub-Sellers)`
+      : rate > 0
+      ? `${CURRENCY}${rate}/100 R$`
+      : 'Not set';
   const queueCount = Number(shopContext.queueCount) || 0;
   const avgEta = Number(shopContext.avgEta) || 20;
   const expressFee = Number(shopContext.expressFee) || 15;
@@ -721,7 +854,10 @@ async function answerShopConcierge({
       mathLines.push(`- Buyer mentioned budget: ${CURRENCY}${hints.budgetPhp.toLocaleString()}`);
       if (hints.budgetRobux != null) {
         mathLines.push(
-          `- Exact Robux for ${CURRENCY}${hints.budgetPhp}: ${hints.budgetRobux.toLocaleString()} Robux at current rate (${CURRENCY}${rate}/100 R$)`
+          `- Exact Robux for ${CURRENCY}${hints.budgetPhp}: ${hints.budgetRobux.toLocaleString()} Robux` +
+            (hints.budgetBreakdown
+              ? ` (Auto-split: ${hints.budgetBreakdown})`
+              : ` at current rate (${displayRateText})`)
         );
       }
       if (hints.matchingGames.length > 0) {
@@ -743,6 +879,7 @@ async function answerShopConcierge({
       mathLines.push(
         `- Buyer mentioned Robux amount: ${hints.requestedRobux.toLocaleString()} R$` +
           (hints.requestedPricePhp != null ? ` -> Exact price: ${CURRENCY}${hints.requestedPricePhp.toLocaleString()}` : '') +
+          (hints.requestedBreakdown ? ` (Auto-split: ${hints.requestedBreakdown})` : '') +
           ` | In stock right now: ${hints.requestedRobux <= totalRobux ? 'YES' : `NO (available: ${totalRobux.toLocaleString()} R$)`}`
       );
     }
@@ -777,9 +914,10 @@ async function answerShopConcierge({
       `You are "Rev", the AI Shop Concierge for **Revéux**, a trusted Philippine Robux, Roblox Gift Card, and Mobile Game Credits (MLBB, HOK, CODM) Discord shop.\n` +
       `Persona: ${personaTone}.\n\n` +
       `LIVE SHOP STATE (use ONLY these facts — NEVER invent prices, stock, promos, or policies):\n` +
-      `- Shop Status: ${shopOpen ? 'OPEN' : 'CLOSED'}\n` +
-      `- Robux Rate: ${rate > 0 ? `${CURRENCY}${rate} per 100 Robux` : 'Not set yet'}\n` +
-      `- Total Available Robux Stock: ${totalRobux.toLocaleString()} R$ (Shop: ${shopRobux.toLocaleString()} R$, Sub-Seller Pool: ${subRobux.toLocaleString()} R$)\n` +
+      `- Shop Status: ${shopOpen ? 'OPEN' : 'CLOSED'} | Shop's Own Stock Toggle: ${shopStockEnabled ? 'ON' : 'OFF (Unavailable — buyers order from Sub-Sellers)'}\n` +
+      `- Robux Rate: ${displayRateText}\n` +
+      `- Total Available Robux Stock: ${totalRobux.toLocaleString()} R$ (Shop: ${shopStockEnabled ? `${shopRobux.toLocaleString()} R$` : 'OFF'}, Sub-Sellers: ${subRobux.toLocaleString()} R$)\n` +
+      `- Available Sub-Sellers (rates already include shop fee): ${subSellerSummary}\n` +
       `- Active Queue: ${queueCount} order(s) in line | Avg Delivery ETA: ~${avgEta} mins\n` +
       `- Express Priority Pass: +${CURRENCY}${expressFee} (puts ticket at #1 in queue)\n` +
       `- Accepted Payments: ${payees.length ? payees.join(', ') : 'GCash / Maya'} (via QR/number inside ticket; split/partial transfers supported; "No receipt = no process!")\n` +
@@ -841,12 +979,13 @@ async function answerShopConcierge({
     );
   } else if (hints.budgetPhp != null) {
     lines.push(`With **${CURRENCY}${hints.budgetPhp.toLocaleString()}**, here's what you can grab right now:`);
-    if (rate > 0 && hints.budgetRobux > 0) {
+    if (hints.budgetRobux > 0) {
       const stockTag =
         hints.budgetRobux <= totalRobux
           ? '✅ in stock'
           : `⚠️ exceeds current ${totalRobux.toLocaleString()} R$ free stock`;
-      lines.push(`• **Robux:** **${hints.budgetRobux.toLocaleString()} Robux** *(at ${CURRENCY}${rate}/100 R$ • ${stockTag})*`);
+      const splitNote = hints.budgetBreakdown ? `\n  ↳ *Split:* ${hints.budgetBreakdown}` : ` *(at ${displayRateText} • ${stockTag})*`;
+      lines.push(`• **Robux:** **${hints.budgetRobux.toLocaleString()} Robux**${splitNote}`);
     }
     for (const m of hints.matchingGames.slice(0, 3)) {
       lines.push(`• **${m.game}:** ${m.label} (**${CURRENCY}${m.price}**)`);
@@ -870,9 +1009,10 @@ async function answerShopConcierge({
       lines.push(`• Formula: \`Listed Price = ceil(Desired Robux ÷ 0.7)\` *(e.g. 1,000 R$ net → 1,429 R$ pass)*.`);
     }
     lines.push(`• Staff will confirm your exact Gamepass instructions once you open a ticket in ${buyMention}.`);
-  } else if (hints.requestedRobux != null && rate > 0) {
+  } else if (hints.requestedRobux != null && hints.requestedPricePhp != null) {
     lines.push(
-      `**${hints.requestedRobux.toLocaleString()} Robux** costs **${CURRENCY}${hints.requestedPricePhp.toLocaleString()}** *(at **${CURRENCY}${rate}/100 R$**)*.`
+      `**${hints.requestedRobux.toLocaleString()} Robux** costs **${CURRENCY}${hints.requestedPricePhp.toLocaleString()}**` +
+        (hints.requestedBreakdown ? `\n• **Auto-Split:** ${hints.requestedBreakdown}` : ` *(at **${displayRateText}**)*.`)
     );
     lines.push(
       hints.requestedRobux <= totalRobux
@@ -892,9 +1032,13 @@ async function answerShopConcierge({
     lines.push(`• **Express Priority:** Add **+${CURRENCY}${expressFee}** when ordering to jump straight to **#1 ⚡ EXPRESS**!`);
   } else if (/(stock|rate|price|how much|magkano|ml|mobile legends|hok|honor|codm|gift ?card|promo|flash)/i.test(qLower)) {
     lines.push(
-      `• **Robux:** **${totalRobux.toLocaleString()} R$** available at **${CURRENCY}${rate}/100 R$**` +
+      `• **Robux:** **${totalRobux.toLocaleString()} R$** available (${displayRateText})` +
+        (!shopStockEnabled ? ' • *Shop stock OFF, Sub-Sellers active*' : '') +
         (flashDrop ? ` *(⚡ Flash Drop active: ${CURRENCY}${flashDrop.rate}/100 R$!)*` : '')
     );
+    if (subListings.length > 0) {
+      lines.push(`• **Sub-Sellers:** ${subSellerSummary}`);
+    }
     lines.push(`• **Games & Gift Cards:** Mobile Legends, Honor of Kings, CODM & Roblox Gift Cards — run \`/prices\` to see every tier.`);
     if (publicPromos.length > 0) {
       lines.push(
@@ -906,7 +1050,7 @@ async function answerShopConcierge({
   } else {
     lines.push(`Hey ${authorName}! I'm **Rev**, the Revéux shop assistant.`);
     lines.push(
-      `• **Live Status:** ${shopOpen ? '🟢 Open' : '🔴 Closed'} • **${totalRobux.toLocaleString()} R$** in stock at **${CURRENCY}${rate}/100 R$** • **${queueCount}** in queue *(~${avgEta}m ETA)*`
+      `• **Live Status:** ${shopOpen ? '🟢 Open' : '🔴 Closed'} • **${totalRobux.toLocaleString()} R$** in stock (${displayRateText}) • **${queueCount}** in queue *(~${avgEta}m ETA)*`
     );
     lines.push(
       `• Try asking me things like *"What can ${CURRENCY}300 get me?"*, *"How much is 1,000 Robux?"*, *"How does gamepass tax work?"*, or head to ${buyMention} to order!`

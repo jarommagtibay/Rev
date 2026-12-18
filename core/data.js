@@ -1155,6 +1155,72 @@ function buildSubSellerAllocationPlan(amount, preferredSellerId = null, excludeC
   };
 }
 
+function computeRobuxForBudgetViaSubSellers(budgetPhp, excludeChannelId = null) {
+  const budget = Number(budgetPhp) || 0;
+  const listings = getSubSellerListings(excludeChannelId).filter((s) => s.available > 0 && s.customerRate > 0);
+  const poolStock = Math.max(0, Number(data.subSellerPoolStock) || 0);
+  const lowestRate =
+    listings.length > 0
+      ? listings[0].customerRate
+      : poolStock > 0 && Number(data.rate) > 0
+      ? Number(data.rate)
+      : null;
+
+  if (budget <= 0 || lowestRate == null) {
+    return { totalRobux: 0, totalCustomerPrice: 0, slices: [], lowestRate };
+  }
+
+  let remainingPhp = budget;
+  const slices = [];
+
+  for (const s of listings) {
+    if (remainingPhp <= 0) break;
+    const maxAfford = Math.floor((remainingPhp * 100) / s.customerRate);
+    const take = Math.min(s.available, maxAfford);
+    if (take <= 0) continue;
+    const cost = Math.round(((take * s.customerRate) / 100) * 100) / 100;
+    slices.push({
+      sellerId: s.userId,
+      sellerName: s.username,
+      amount: take,
+      supplierRate: s.supplierRate,
+      customerRate: s.customerRate,
+      customerPrice: cost,
+      payoutAmount: Math.round(((take * s.supplierRate) / 100) * 100) / 100,
+    });
+    remainingPhp = Math.max(0, Math.round((remainingPhp - cost) * 100) / 100);
+  }
+
+  if (remainingPhp > 0 && poolStock > 0 && Number(data.rate) > 0) {
+    const cRate = Number(data.rate);
+    const sRate = Math.max(0, Math.round((cRate - SUB_SELLER_MARKUP) * 100) / 100);
+    const maxAfford = Math.floor((remainingPhp * 100) / cRate);
+    const take = Math.min(poolStock, maxAfford);
+    if (take > 0) {
+      const cost = Math.round(((take * cRate) / 100) * 100) / 100;
+      slices.push({
+        sellerId: null,
+        sellerName: 'Sub-Seller Pool',
+        amount: take,
+        supplierRate: sRate,
+        customerRate: cRate,
+        customerPrice: cost,
+        payoutAmount: Math.round(((take * sRate) / 100) * 100) / 100,
+      });
+    }
+  }
+
+  const totalRobux = slices.reduce((sum, sl) => sum + sl.amount, 0);
+  const totalCustomerPrice = Math.round(slices.reduce((sum, sl) => sum + sl.customerPrice, 0));
+
+  return {
+    totalRobux,
+    totalCustomerPrice,
+    slices,
+    lowestRate,
+  };
+}
+
 recomputeSubSellerStock();
 
 module.exports = {
@@ -1209,4 +1275,5 @@ module.exports = {
   getReservedForSubSeller,
   getSubSellerListings,
   buildSubSellerAllocationPlan,
+  computeRobuxForBudgetViaSubSellers,
 };

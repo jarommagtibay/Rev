@@ -23,6 +23,7 @@ const {
   getConciergeConfig,
   getExpressFee,
   getGiftCards,
+  getSubSellerListings,
   updateConciergeConfig,
 } = require('../core/data');
 const { EPHEMERAL, isStaff, orderLabel } = require('../core/helpers');
@@ -176,12 +177,23 @@ function buildLiveShopContext() {
     (p) => p.public === true && (p.maxUses == null || (p.used || 0) < p.maxUses)
   );
 
+  const subSellerListings = getSubSellerListings()
+    .filter((s) => s.available > 0 && s.customerRate != null)
+    .map((s) => ({
+      userId: s.userId,
+      username: s.username,
+      available: s.available,
+      customerRate: s.customerRate,
+    }));
+
   return {
     shopOpen: data.shopOpen !== false,
+    shopStockEnabled: data.shopStockEnabled !== false,
     rate: Number(data.rate) || 0,
     totalRobux: totalAvailableRobux(),
     shopRobux: availableStock(),
     subSellerRobux: availableSubSellerStock(),
+    subSellerListings,
     queueCount: (data.queue || []).filter((e) => !e.onHold).length,
     avgEta: getAverageETA(),
     expressFee: getExpressFee(),
