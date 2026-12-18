@@ -564,6 +564,9 @@ async function markSentUnlocked(message, channel, guild, user, proof, opts = {})
 
   // Move everyone else up
   await refreshQueue(guild);
+  try {
+    require('../features/statschannels').refreshStatChannels().catch(() => {});
+  } catch {}
   return isSplit ? { partial: false, finalOfSplit: true, part: source, partAmount: finalPartAmount } : {};
 }
 

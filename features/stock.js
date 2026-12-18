@@ -293,6 +293,9 @@ async function postStockBoard() {
     data.stockMessageId = sent.id;
     data.stockPostedAt = Date.now();
     saveData();
+    try {
+      require('./statschannels').refreshStatChannels().catch(() => {});
+    } catch {}
     return true;
   } catch (err) {
     console.error('Could not post the stock board:', err);
@@ -365,6 +368,9 @@ async function handle(interaction) {
     data.shopStockEnabled = sub === 'on';
     saveData();
     postStockBoard().catch(() => {});
+    try {
+      require('./statschannels').refreshStatChannels().catch(() => {});
+    } catch {}
     await interaction.reply({
       content:
         sub === 'on'

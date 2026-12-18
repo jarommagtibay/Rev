@@ -407,6 +407,9 @@ function buildSubSellerRosterPayload() {
 
 let refreshingRoster = false;
 async function refreshSubSellerRoster({ repost = false } = {}) {
+  try {
+    require('./statschannels').refreshStatChannels().catch(() => {});
+  } catch {}
   if (!SUB_SELLER_CHANNEL_ID || refreshingRoster) return null;
   refreshingRoster = true;
   try {

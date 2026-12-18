@@ -69,6 +69,7 @@ function loadData() {
           : 0,
       concierge: d.concierge && typeof d.concierge === 'object' ? d.concierge : {},
       buyerTitles: d.buyerTitles && typeof d.buyerTitles === 'object' ? d.buyerTitles : {},
+      statsChannels: d.statsChannels && typeof d.statsChannels === 'object' ? d.statsChannels : null,
     };
   } catch (err) {
     // If data.json exists but is broken, keep a copy so it is not overwritten and lost
@@ -126,6 +127,7 @@ function loadData() {
       subSellerPoolStock: 0,
       concierge: {},
       buyerTitles: {},
+      statsChannels: null,
     };
   }
 }

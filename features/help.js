@@ -381,14 +381,19 @@ function buildStaffHelpEmbed() {
           `• **Close Ticket:** Generates HTML transcript for \`#ticket-logs\` and deletes channel (staff only)`,
       },
       {
-        name: '🔍  AI, Lookup & Receipt Tools',
+        name: '🤝  Shop Stock & Sub-Seller Controls',
         value:
-          '• `/config <view|set> [stock] [subseller_stock] [subseller] [rate] [express] [lowstock] [reserved]` — View or update all shop/sub-seller config live\n' +
+          '• `/config <view|set>` — Update shop stock, sub-seller stock, rate, express fee, low stock & reserved\n' +
           '• `/shopstock <on|off|status>` — Turn shop stock ON or OFF (even when stock > 0)\n' +
+          '• `/statschannels <setup|refresh|status|remove>` — Live auto-updating sidebar stat voice channels (all stocks & rates)\n' +
           '• `/subseller [seller] [payout] [note]` — Forward buyer order to sub-seller channel\n' +
           '• `/mystock <view|set|add|remove|rate|roster>` — Sub-seller stock, self-set rate (+₱2 buyer markup) & live roster\n' +
-          '• `/subduty <ready|busy|offline|view>` — Sub-seller availability status for targeted pings\n' +
-          '• `/payouts <view|rate|default_rate|settle|reset>` & `/mypayout` — Sub-seller rates, unpaid payouts & profit margins\n' +
+          '• `/subduty <ready|busy|offline|view> [seller]` — Sub-seller availability & staff offline control\n' +
+          '• `/payouts <view|rate|default_rate|settle|reset>` & `/mypayout` — Sub-seller rates, unpaid payouts & profit margins',
+      },
+      {
+        name: '🔍  AI, Lookup & Receipt Tools',
+        value:
           '• `/concierge <setup|status|post-welcome|test-hype>` & `/ask` — Rev AI Shop Concierge & big-order hype\n' +
           '• `/card [user]` — Collectible VIP Buyer Card PNG\n' +
           '• `/find [order] [user] [robloxname]` — Look up orders, receipts, and customer details\n' +

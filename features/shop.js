@@ -120,6 +120,10 @@ async function runShop(interaction) {
     }
   }
 
+  try {
+    require('./statschannels').refreshStatChannels().catch(() => {});
+  } catch {}
+
   return interaction.editReply(
     `The shop is now **${wantOpen ? 'open' : 'closed'}**.${note}`
   );

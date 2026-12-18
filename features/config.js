@@ -311,6 +311,10 @@ async function runConfigSet(interaction) {
 
   saveData();
 
+  try {
+    require('./statschannels').refreshStatChannels().catch(() => {});
+  } catch {}
+
   if (newStock !== null) {
     checkStockAlerts(data.stock).catch(() => {});
   }
