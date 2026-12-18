@@ -353,6 +353,10 @@ function buildSubSellerRosterPayload() {
       .setLabel('Toggle Status (🟢/🟡/🌙)')
       .setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
+      .setCustomId('open_subseller_help')
+      .setLabel('Help / Payouts')
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
       .setCustomId('subseller_roster_refresh')
       .setLabel('Refresh')
       .setStyle(ButtonStyle.Secondary)

@@ -8,11 +8,26 @@ const {
   SlashCommandBuilder,
   StringSelectMenuBuilder,
 } = require('discord.js');
-const { COLOR, BUY_CHANNEL_ID } = require('../config');
+const { COLOR, CURRENCY, BUY_CHANNEL_ID, SUB_SELLER_CHANNEL_ID, SUB_SELLER_ROLE_ID } = require('../config');
 const M = require('../messages');
+const {
+  data,
+  formatPeso,
+  getSubSellerStatus,
+  setSubSellerStatus,
+  getSubSellerRate,
+  getSubSellerLedger,
+} = require('../core/data');
 const { EPHEMERAL, fill, isStaff } = require('../core/helpers');
 
 const STAFF_HELP_CMD = (M.commandNames && M.commandNames.staffhelp) || 'staffhelp';
+const SUBSELLER_HELP_CMD = (M.commandNames && M.commandNames.subsellerhelp) || 'subsellerhelp';
+
+function isSubSellerOrStaff(member) {
+  if (!member) return false;
+  if (isStaff(member)) return true;
+  return Boolean(SUB_SELLER_ROLE_ID && member.roles && member.roles.cache.has(SUB_SELLER_ROLE_ID));
+}
 
 const commands = [
   new SlashCommandBuilder()
@@ -21,6 +36,9 @@ const commands = [
   new SlashCommandBuilder()
     .setName(STAFF_HELP_CMD)
     .setDescription('Staff only: cheat sheet of all staff commands and ticket workflow'),
+  new SlashCommandBuilder()
+    .setName(SUBSELLER_HELP_CMD)
+    .setDescription('Sub-sellers & staff: easy interactive guide, live stats, and 1-tap controls'),
 ];
 
 const HELP_CATEGORIES = [
@@ -366,15 +384,17 @@ function buildStaffHelpEmbed() {
         name: '🔍  AI, Lookup & Receipt Tools',
         value:
           '• `/config <view|set> [stock] [subseller_stock] [subseller] [rate] [express] [lowstock] [reserved]` — View or update all shop/sub-seller config live\n' +
-          '• `/subseller [seller] [payout] [note]` — Forward buyer username, account name, Robux & price to sub-seller channel\n' +
-          '• `/mystock <view|set|add|remove>` — Sub-sellers manage their own personal Robux stock\n' +
+          '• `/subseller [seller] [payout] [note]` — Forward buyer order to sub-seller channel\n' +
+          '• `/mystock <view|set|add|remove|roster>` — Sub-seller stock & live `#sub-seller-channel` roster\n' +
+          '• `/subduty <ready|busy|offline|view>` — Sub-seller availability status for targeted pings\n' +
+          '• `/payouts <view|rate|default_rate|settle>` & `/mypayout` — Sub-seller supplier rates, unpaid payouts & profit margins\n' +
+          '• `/concierge <setup|status|post-welcome|test-hype>` & `/ask` — Rev AI Shop Concierge & big-order hype\n' +
+          '• `/card [user]` — Collectible VIP Buyer Card PNG\n' +
           '• `/find [order] [user] [robloxname]` — Look up orders, receipts, and customer details\n' +
           '• `/searchlogs <query>` — Search closed ticket transcripts using natural language\n' +
-          '• `/handoff [public]` — Generate a 4-line staff handoff summary of the current ticket\n' +
-          '• `/copilot [focus]` — Private AI assistant with 1-click suggested replies & actions\n' +
+          '• `/handoff [public]` & `/copilot [focus]` — AI ticket handoff summary & 1-click reply copilot\n' +
           '• `/announce <topic> [channel] [ping]` — AI promo/flash drop writer with preview & post\n' +
-          '• `/checkreceipt` — View extracted Ref No, Amount, Tamper & split payment history\n' +
-          '• `/addpayment <amount> [note] [reset]` — Record or adjust a partial/split payment',
+          '• `/checkreceipt` & `/addpayment <amount> [note]` — Receipt scan details & split payment tracking',
       },
       {
         name: '🛡️  Staff Operations & Moderation',
@@ -393,7 +413,256 @@ function buildStaffHelpEmbed() {
     .setTimestamp();
 }
 
-function buildHelpComponents(category = 'overview', isUserStaff = false) {
+const SUBSELLER_STATUS_META = {
+  ready: { emoji: '🟢', label: 'Ready' },
+  busy: { emoji: '🟡', label: 'Busy' },
+  offline: { emoji: '🌙', label: 'Offline' },
+};
+
+const SUBSELLER_HELP_TOPICS = [
+  {
+    value: 'quickstart',
+    label: 'Quick Start (4 Easy Steps)',
+    emoji: '🚀',
+    description: 'Simple step-by-step guide from stock to payout',
+  },
+  {
+    value: 'stock_duty',
+    label: 'Stock & Availability Status',
+    emoji: '📦',
+    description: 'How /mystock, /subduty, and targeted pings work',
+  },
+  {
+    value: 'claiming',
+    label: 'Claiming, Splits & Delivery',
+    emoji: '🧩',
+    description: 'Copy Info, Claim, Claim Partial, and Sent buttons',
+  },
+  {
+    value: 'payouts',
+    label: 'My Payouts & Earnings',
+    emoji: '💰',
+    description: 'How supplier rates, pending payouts & settlements work',
+  },
+];
+
+function buildSubSellerHelpPayload(user, member, topic = 'quickstart') {
+  const userId = user.id;
+  const staff = isStaff(member);
+  const balObj = data.subSellerBalances && data.subSellerBalances[userId];
+  const ownStock = balObj ? Math.max(0, Number(balObj.stock) || 0) : 0;
+  const st = getSubSellerStatus(userId);
+  const stMeta = SUBSELLER_STATUS_META[st.status] || SUBSELLER_STATUS_META.ready;
+  const [ledger] = getSubSellerLedger(userId);
+  const rateInfo = getSubSellerRate(userId);
+  const pendingPayout = ledger ? ledger.pendingPayout : 0;
+  const pendingOrders = ledger ? ledger.pendingOrders : 0;
+  const rateText =
+    rateInfo.ratePer100 != null ? `${CURRENCY}${rateInfo.ratePer100}/100 R$` : 'Not set';
+  const subChan = SUB_SELLER_CHANNEL_ID ? `<#${SUB_SELLER_CHANNEL_ID}>` : 'the sub-seller channel';
+
+  const statusBanner =
+    `> ${stMeta.emoji} **Status:** \`${stMeta.label}\`  •  📦 **My Stock:** \`${ownStock.toLocaleString()} R$\`\n` +
+    `> 💰 **Pending Payout:** \`${formatPeso(pendingPayout)}\` *(${pendingOrders} orders)*  •  🏷️ **Rate:** \`${rateText}\``;
+
+  const embed = new EmbedBuilder().setColor(COLOR).setTimestamp();
+
+  switch (topic) {
+    case 'stock_duty':
+      embed
+        .setTitle('📦  Sub-Seller Guide: Stock & Availability')
+        .setDescription(`${statusBanner}\n\nKeep your stock and status updated so the bot only pings you when you're free and have enough Robux!`)
+        .addFields(
+          {
+            name: '📦  Updating Your Stock (2 Easy Ways)',
+            value:
+              '• **Easiest:** Tap **Update My Stock** right below (or on the Live Stock Roster) and type your exact Robux.\n' +
+              '• **Commands:** `/mystock set <amount>`, `/mystock add <amount>`, `/mystock remove <amount>`, or `/mystock view`.',
+          },
+          {
+            name: '🟢  Availability Status (No More Spam Pings)',
+            value:
+              '• **`🟢 Ready`** — You get pinged first for orders you can cover.\n' +
+              '• **`🟡 Busy`** — Only pinged if no `Ready` seller has enough stock.\n' +
+              '• **`🌙 Offline`** — Excluded from individual pings while you sleep/rest.\n' +
+              '• Tap **Switch Status** below or run `/subduty ready|busy|offline [note]`.',
+          }
+        )
+        .setFooter({ text: 'Tip: Use the buttons below so you never have to type commands!' });
+      break;
+
+    case 'claiming':
+      embed
+        .setTitle('🧩  Sub-Seller Guide: Claiming, Splits & Delivery')
+        .setDescription(`${statusBanner}\n\nEverything you need to know about the buttons on order cards in ${subChan}:`)
+        .addFields(
+          {
+            name: '1️⃣  Copy Info',
+            value: 'Opens a clean mobile-friendly popup with the buyer’s **Username**, **Account Name**, **Robux**, and **Price** so you can tap & copy fast.',
+          },
+          {
+            name: '2️⃣  Claim / Unclaim (Full Order)',
+            value: 'Tap **Claim** to lock the order to yourself so nobody else double-sends. Tap **Unclaim** if you need to let someone else take it.',
+          },
+          {
+            name: '3️⃣  Claim Partial (Big Orders Split)',
+            value:
+              'If an order is bigger than your stock (e.g. `1,500 R$` and you have `1,000 R$`):\n' +
+              '• Tap **Claim Partial** and enter `1000` — another seller can claim the remaining `500`!\n' +
+              '• Each seller taps **Send My Split** with their own proof screenshot. The buyer’s ticket finishes automatically at 100%.',
+          },
+          {
+            name: '4️⃣  Sent / Send My Split',
+            value: 'Attach your delivery proof screenshot(s). The bot **automatically** sends proof to the buyer’s ticket, deducts your `/mystock`, and logs your payout!',
+          }
+        )
+        .setFooter({ text: 'Always double-check the exact @username before sending Robux' });
+      break;
+
+    case 'payouts': {
+      const recentUnpaid = (ledger?.unsettledEntries || [])
+        .slice(-5)
+        .reverse()
+        .map((p) => {
+          const amtText = p.rateMissing ? '*No rate set*' : `**${formatPeso(p.payoutAmount)}**`;
+          return `• \`#${p.orderId}\` — ${p.robuxAmount.toLocaleString()} R$ → ${amtText}`;
+        });
+
+      embed
+        .setTitle('💰  Sub-Seller Guide: Payouts & Earnings')
+        .setDescription(`${statusBanner}\n\nEvery time you click **Sent** or **Send My Split**, your payout is calculated and saved automatically.`)
+        .addFields(
+          {
+            name: '📒  How Payouts Work',
+            value:
+              '• Staff sets your supplier rate per `100 R$` (or a manual payout per order).\n' +
+              '• Run `/mypayout` anytime (or tap **My Payouts** below) to see your pending total and history.\n' +
+              '• When staff pays you via `/payouts settle`, your pending balance resets to `₱0` and you receive a payout slip DM.',
+          },
+          {
+            name: '🧾  Your Latest Unsettled Orders',
+            value: recentUnpaid.length > 0 ? recentUnpaid.join('\n') : '*No unsettled orders right now!*',
+          },
+          {
+            name: '✅  Lifetime Settled',
+            value: `**${formatPeso(ledger?.settledPayout || 0)}** across \`${ledger?.settledOrders || 0}\` orders (${(ledger?.settledRobux || 0).toLocaleString()} R$)`,
+          }
+        )
+        .setFooter({ text: 'Run /mypayout for full settlement history' });
+      break;
+    }
+
+    case 'staff_tools':
+      embed
+        .setTitle('🛡️  Staff Sub-Seller Controls')
+        .setDescription(`${statusBanner}\n\nStaff commands for dispatching, stock roster, rates, and settling payouts:`)
+        .addFields(
+          {
+            name: '📤  Dispatch & Live Roster',
+            value:
+              '• `/subseller [seller] [payout] [note]` — Forward a ticket to the sub-seller channel\n' +
+              '• `/mystock roster` — Post or repost the live auto-updating Sub-Seller Stock Roster\n' +
+              '• `/config set subseller_stock:<amt> [subseller:@user]` — Adjust a sub-seller’s stock manually',
+          },
+          {
+            name: '💸  Rates & Payout Settlements',
+            value:
+              '• `/payouts rate seller:@user rate_per_100:<₱>` — Set a sub-seller’s supplier rate\n' +
+              '• `/payouts default_rate rate_per_100:<₱>` — Set fallback supplier rate\n' +
+              '• `/payouts view [seller:@user]` — View unpaid balances & shop profit margins\n' +
+              '• `/payouts settle seller:@user [note] [proof]` — Mark paid & DM receipt slip',
+          }
+        )
+        .setFooter({ text: 'Staff-only section • Revéux Shop' });
+      break;
+
+    case 'quickstart':
+    default:
+      embed
+        .setTitle('🤝  Revéux Sub-Seller Quick Hub')
+        .setDescription(
+          `${statusBanner}\n\n` +
+            `**How it works in 4 easy steps:**\n` +
+            `**1.** Tap **Update Stock** below so the bot knows how much Robux you have.\n` +
+            `**2.** Keep your status on **🟢 Ready** (tap **Switch Status** when busy or going offline).\n` +
+            `**3.** When pinged in ${subChan}, tap **Claim** *(or **Claim Partial** for big orders)* → **Copy Info** → send the Robux.\n` +
+            `**4.** Tap **Sent** *(or **Send My Split**)* and upload proof — your stock deducts & your payout logs automatically!`
+        )
+        .addFields({
+          name: '⌨️  Handy Commands (Optional — buttons below do it faster!)',
+          value:
+            '• `/mystock view|set|add|remove` — Manage your Robux stock\n' +
+            '• `/subduty ready|busy|offline` — Set availability status\n' +
+            '• `/mypayout` — View pending payout earnings & settled slips\n' +
+            `• \`/${SUBSELLER_HELP_CMD}\` — Re-open this hub anytime`,
+        })
+        .setFooter({ text: 'Use the dropdown for detailed guides, or tap a quick button below!' });
+      break;
+  }
+
+  const options = [...SUBSELLER_HELP_TOPICS];
+  if (staff) {
+    options.push({
+      value: 'staff_tools',
+      label: 'Staff Sub-Seller Controls',
+      emoji: '🛡️',
+      description: 'Dispatch, roster, supplier rates & settling payouts',
+    });
+  }
+
+  const menuRow = new ActionRowBuilder().addComponents(
+    new StringSelectMenuBuilder()
+      .setCustomId('subseller_help_select')
+      .setPlaceholder('📂 Pick a sub-seller topic...')
+      .addOptions(
+        options.map((opt) => ({
+          label: opt.label,
+          value: opt.value,
+          description: opt.description,
+          emoji: opt.emoji,
+          default: opt.value === topic,
+        }))
+      )
+  );
+
+  const actionRow = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('subseller_roster_mystock')
+      .setLabel('📦 Update Stock')
+      .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId(`subseller_help_duty:${topic}`)
+      .setLabel(`🔄 Status: ${stMeta.emoji} ${stMeta.label}`)
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId('subseller_help_payout')
+      .setLabel('💰 My Payouts')
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId(`subseller_help_refresh:${topic}`)
+      .setLabel('Refresh')
+      .setStyle(ButtonStyle.Secondary)
+  );
+
+  return { embeds: [embed], components: [menuRow, actionRow], flags: EPHEMERAL };
+}
+
+async function runSubSellerHelp(interaction, topic = 'quickstart') {
+  if (!isSubSellerOrStaff(interaction.member)) {
+    return interaction.reply({
+      content: 'Only sub-sellers or staff can use `/subsellerhelp`.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  const payload = buildSubSellerHelpPayload(interaction.user, interaction.member, topic);
+  if (interaction.isButton() || interaction.isStringSelectMenu()) {
+    return interaction.update(payload);
+  }
+  return interaction.reply(payload);
+}
+
+function buildHelpComponents(category = 'overview', isUserStaff = false, isUserSubSeller = false) {
   const selectMenu = new StringSelectMenuBuilder()
     .setCustomId('help_category_select')
     .setPlaceholder('📂 Select a guide topic...')
@@ -409,15 +678,25 @@ function buildHelpComponents(category = 'overview', isUserStaff = false) {
 
   const rows = [new ActionRowBuilder().addComponents(selectMenu)];
 
+  const extraRow = new ActionRowBuilder();
   if (isUserStaff) {
-    rows.push(
-      new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-          .setCustomId('view_staff_help')
-          .setLabel('View Staff Commands')
-          .setStyle(ButtonStyle.Danger)
-      )
+    extraRow.addComponents(
+      new ButtonBuilder()
+        .setCustomId('view_staff_help')
+        .setLabel('View Staff Commands')
+        .setStyle(ButtonStyle.Danger)
     );
+  }
+  if (isUserSubSeller) {
+    extraRow.addComponents(
+      new ButtonBuilder()
+        .setCustomId('view_subseller_help')
+        .setLabel('Sub-Seller Hub')
+        .setStyle(ButtonStyle.Primary)
+    );
+  }
+  if (extraRow.components.length > 0) {
+    rows.push(extraRow);
   }
 
   return rows;
@@ -425,8 +704,9 @@ function buildHelpComponents(category = 'overview', isUserStaff = false) {
 
 async function runHelp(interaction, category = 'overview') {
   const staff = isStaff(interaction.member);
+  const subSeller = isSubSellerOrStaff(interaction.member);
   const embed = buildCustomerHelpEmbed(category);
-  const components = buildHelpComponents(category, staff);
+  const components = buildHelpComponents(category, staff, subSeller);
 
   const response = { embeds: [embed], components, flags: EPHEMERAL };
   if (interaction.isButton() || interaction.isStringSelectMenu()) {
@@ -448,7 +728,11 @@ async function runStaffHelp(interaction) {
     new ButtonBuilder()
       .setCustomId('view_customer_help')
       .setLabel('View Customer Guide')
-      .setStyle(ButtonStyle.Secondary)
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId('view_subseller_help')
+      .setLabel('Sub-Seller Hub')
+      .setStyle(ButtonStyle.Primary)
   );
 
   const response = { embeds: [embed], components: [row], flags: EPHEMERAL };
@@ -468,12 +752,21 @@ async function handle(interaction) {
       await runStaffHelp(interaction);
       return true;
     }
+    if (interaction.commandName === SUBSELLER_HELP_CMD) {
+      await runSubSellerHelp(interaction, 'quickstart');
+      return true;
+    }
   }
 
   if (interaction.isStringSelectMenu()) {
     if (interaction.customId === 'help_category_select') {
       const selected = interaction.values[0] || 'overview';
       await runHelp(interaction, selected);
+      return true;
+    }
+    if (interaction.customId === 'subseller_help_select') {
+      const selected = interaction.values[0] || 'quickstart';
+      await runSubSellerHelp(interaction, selected);
       return true;
     }
   }
@@ -485,6 +778,43 @@ async function handle(interaction) {
     }
     if (interaction.customId === 'view_customer_help') {
       await runHelp(interaction, 'overview');
+      return true;
+    }
+    if (interaction.customId === 'view_subseller_help') {
+      await runSubSellerHelp(interaction, 'quickstart');
+      return true;
+    }
+    if (interaction.customId === 'open_subseller_help') {
+      if (!isSubSellerOrStaff(interaction.member)) {
+        await interaction.reply({ content: 'Only sub-sellers or staff can open the Sub-Seller Hub.', flags: EPHEMERAL });
+        return true;
+      }
+      await interaction.reply(buildSubSellerHelpPayload(interaction.user, interaction.member, 'quickstart'));
+      return true;
+    }
+    if (interaction.customId === 'subseller_help_payout') {
+      await runSubSellerHelp(interaction, 'payouts');
+      return true;
+    }
+    if (interaction.customId.startsWith('subseller_help_refresh:')) {
+      const topic = interaction.customId.split(':')[1] || 'quickstart';
+      await runSubSellerHelp(interaction, topic);
+      return true;
+    }
+    if (interaction.customId.startsWith('subseller_help_duty:')) {
+      if (!isSubSellerOrStaff(interaction.member)) {
+        await interaction.reply({ content: 'Only sub-sellers or staff can toggle status.', flags: EPHEMERAL });
+        return true;
+      }
+      const topic = interaction.customId.split(':')[1] || 'quickstart';
+      const cur = getSubSellerStatus(interaction.user.id).status;
+      const order = ['ready', 'busy', 'offline'];
+      const next = order[(order.indexOf(cur) + 1) % order.length];
+      setSubSellerStatus(interaction.user.id, interaction.user.username, next, '');
+      try {
+        require('./subseller').refreshSubSellerRoster().catch(() => {});
+      } catch {}
+      await runSubSellerHelp(interaction, topic);
       return true;
     }
   }
