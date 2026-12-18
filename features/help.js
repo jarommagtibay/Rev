@@ -483,10 +483,10 @@ function buildSubSellerHelpPayload(user, member, topic = 'quickstart') {
           {
             name: '🟢  Availability Status (No More Spam Pings)',
             value:
-              '• **`🟢 Ready`** — You get pinged first for orders you can cover.\n' +
+              '• **`🟢 Ready`** — You get pinged first and shown to buyers.\n' +
               '• **`🟡 Busy`** — Only pinged if no `Ready` seller has enough stock.\n' +
-              '• **`🌙 Offline`** — Excluded from individual pings while you sleep/rest.\n' +
-              '• Tap **Switch Status** below or run `/subduty ready|busy|offline [note]`.',
+              '• **`🌙 Offline`** *(Staff only)* — Staff can turn any sub-seller offline (`/subduty offline @seller`) to hide their stock from buyers & pings while away.\n' +
+              '• Tap **Switch Status** below or run `/subduty ready|busy [note]`.',
           }
         )
         .setFooter({ text: 'Tip: Use the buttons below so you never have to type commands!' });
@@ -566,9 +566,10 @@ function buildSubSellerHelpPayload(user, member, topic = 'quickstart') {
               '• `/config set subseller_stock:<amt> [subseller:@user]` — Adjust a sub-seller’s stock manually',
           },
           {
-            name: '💸  Rates & Payout Settlements',
+            name: '💸  Rates, Offline Control & Settlements',
             value:
               '• `/shopstock <on|off|status>` — Turn shop stock ON or OFF (shows unavailable when OFF)\n' +
+              '• `/subduty offline|ready seller:@user` — Turn any sub-seller OFF/ON (hides offline seller from board & buyers)\n' +
               '• `/payouts rate seller:@user rate_per_100:<₱>` — Set a sub-seller’s supplier rate (+₱2 added for buyers)\n' +
               '• `/payouts default_rate rate_per_100:<₱>` — Set fallback supplier rate\n' +
               '• `/payouts view [seller:@user]` — View unpaid balances & shop profit margins\n' +
@@ -808,13 +809,22 @@ async function handle(interaction) {
         await interaction.reply({ content: 'Only sub-sellers or staff can toggle status.', flags: EPHEMERAL });
         return true;
       }
+      const staffUser = isStaff(interaction.member);
       const topic = interaction.customId.split(':')[1] || 'quickstart';
       const cur = getSubSellerStatus(interaction.user.id).status;
-      const order = ['ready', 'busy', 'offline'];
+      if (!staffUser && cur === 'offline') {
+        await interaction.reply({
+          content: '🌙 Your status is currently **Offline** (set by staff). Ask staff to turn you back online with `/subduty ready`.',
+          flags: EPHEMERAL,
+        });
+        return true;
+      }
+      const order = staffUser ? ['ready', 'busy', 'offline'] : ['ready', 'busy'];
       const next = order[(order.indexOf(cur) + 1) % order.length];
       setSubSellerStatus(interaction.user.id, interaction.user.username, next, '');
       try {
         require('./subseller').refreshSubSellerRoster().catch(() => {});
+        require('./stock').postStockBoard().catch(() => {});
       } catch {}
       await runSubSellerHelp(interaction, topic);
       return true;

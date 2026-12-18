@@ -1038,16 +1038,17 @@ function getReservedForSubSeller(sellerId, excludeChannelId = null) {
   return total;
 }
 
-function getSubSellerListings(excludeChannelId = null) {
+function getSubSellerListings(excludeChannelId = null, { includeOffline = false } = {}) {
   const balances = getSubSellerBalances();
   const listings = [];
   for (const b of balances) {
     const totalStock = Math.max(0, Number(b.stock) || 0);
     if (totalStock <= 0) continue;
+    const statusInfo = getSubSellerStatus(b.userId);
+    if (!includeOffline && statusInfo.status === 'offline') continue;
     const reserved = getReservedForSubSeller(b.userId, excludeChannelId);
     const available = Math.max(0, totalStock - reserved);
     const rateInfo = getSubSellerCustomerRate(b.userId);
-    const statusInfo = getSubSellerStatus(b.userId);
     listings.push({
       userId: b.userId,
       username: b.username || 'SubSeller',

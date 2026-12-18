@@ -166,11 +166,14 @@ const commands = [
     ),
   new SlashCommandBuilder()
     .setName('subduty')
-    .setDescription('Sub-sellers & staff: set your availability status for order pings')
+    .setDescription('Sub-sellers & staff: set availability status (staff only for offline)')
     .addSubcommand((sub) =>
       sub
         .setName('ready')
-        .setDescription('Mark yourself Ready (prioritized for dispatch pings)')
+        .setDescription('Mark Ready (staff can pass a seller to turn them back online)')
+        .addUserOption((o) =>
+          o.setName('seller').setDescription('Staff only: sub-seller to mark Ready').setRequired(false)
+        )
         .addStringOption((o) =>
           o.setName('note').setDescription('Optional note (e.g. Fast online now)').setRequired(false).setMaxLength(100)
         )
@@ -178,7 +181,10 @@ const commands = [
     .addSubcommand((sub) =>
       sub
         .setName('busy')
-        .setDescription('Mark yourself Busy / Slow (only pinged if no Ready seller can cover)')
+        .setDescription('Mark Busy / Slow (only pinged if no Ready seller can cover)')
+        .addUserOption((o) =>
+          o.setName('seller').setDescription('Staff only: sub-seller to mark Busy').setRequired(false)
+        )
         .addStringOption((o) =>
           o.setName('note').setDescription('Optional note (e.g. Slow replies, in class)').setRequired(false).setMaxLength(100)
         )
@@ -186,9 +192,12 @@ const commands = [
     .addSubcommand((sub) =>
       sub
         .setName('offline')
-        .setDescription('Mark yourself Offline (excluded from targeted dispatch pings)')
+        .setDescription('Staff only: turn a sub-seller Offline (hides their stock from buyers & pings)')
+        .addUserOption((o) =>
+          o.setName('seller').setDescription('Sub-seller to turn Offline (leave blank for yourself)').setRequired(false)
+        )
         .addStringOption((o) =>
-          o.setName('note').setDescription('Optional note (e.g. Sleeping, back tomorrow)').setRequired(false).setMaxLength(100)
+          o.setName('note').setDescription('Optional note (e.g. Not available right now)').setRequired(false).setMaxLength(100)
         )
     )
     .addSubcommand((sub) =>
@@ -1230,14 +1239,46 @@ async function runSubDutyCommand(interaction) {
     });
   }
 
+  const staffUser = isStaff(interaction.member);
+  const sellerOpt = interaction.options.getUser('seller');
+  const targetUser = sellerOpt || interaction.user;
+
+  if (sub === 'offline' && !staffUser) {
+    return interaction.reply({
+      content: 'Only staff can turn a sub-seller **Offline**. Use `/subduty busy` if you are slow, or ask staff to turn you offline.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  if (sellerOpt && sellerOpt.id !== interaction.user.id && !staffUser) {
+    return interaction.reply({
+      content: 'Only staff can change another sub-seller’s availability status.',
+      flags: EPHEMERAL,
+    });
+  }
+
+  if (!staffUser && getSubSellerStatus(interaction.user.id).status === 'offline') {
+    return interaction.reply({
+      content: '🌙 Your status was set to **Offline** by staff. Please ask staff to run `/subduty ready` when you are back!',
+      flags: EPHEMERAL,
+    });
+  }
+
   const note = (interaction.options.getString('note') || '').trim();
-  setSubSellerStatus(interaction.user.id, interaction.user.username, sub, note);
+  setSubSellerStatus(targetUser.id, targetUser.username, sub, note);
   refreshSubSellerRoster().catch(() => {});
+  postStockBoard().catch(() => {});
 
   const meta = STATUS_META[sub] || STATUS_META.ready;
   const noteInfo = note ? `\n> Note: *"${note}"*` : '';
+  const whoText = targetUser.id === interaction.user.id ? 'Your' : `${targetUser}'s`;
+  const boardNote =
+    sub === 'offline'
+      ? '\n*(Hidden from public Stock Board, buyer dropdown, and dispatch pings until turned back on by staff.)*'
+      : '\n*(Public Stock Board & Live Roster updated.)*';
+
   return interaction.reply({
-    content: `${meta.emoji} Your sub-seller status is now **${meta.label}**.${noteInfo}`,
+    content: `${meta.emoji} ${whoText} sub-seller status is now **${meta.label}**.${noteInfo}${boardNote}`,
     flags: EPHEMERAL,
   });
 }
@@ -2311,10 +2352,19 @@ async function handle(interaction) {
         await interaction.reply({ content: 'Only sub-sellers or staff can toggle availability status.', flags: EPHEMERAL });
         return true;
       }
+      const staffUser = isStaff(interaction.member);
       const cur = getSubSellerStatus(interaction.user.id).status;
-      const order = ['ready', 'busy', 'offline'];
+      if (!staffUser && cur === 'offline') {
+        await interaction.reply({
+          content: '🌙 Your status is currently **Offline** (set by staff). Ask staff to turn you back online with `/subduty ready`.',
+          flags: EPHEMERAL,
+        });
+        return true;
+      }
+      const order = staffUser ? ['ready', 'busy', 'offline'] : ['ready', 'busy'];
       const next = order[(order.indexOf(cur) + 1) % order.length];
       setSubSellerStatus(interaction.user.id, interaction.user.username, next, '');
+      postStockBoard().catch(() => {});
       await interaction.update(buildSubSellerRosterPayload());
       return true;
     }

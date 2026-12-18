@@ -1,7 +1,7 @@
 // Queue helpers
 const { EmbedBuilder } = require('discord.js');
 const { COLOR } = require('../config');
-const { data, saveData } = require('./data');
+const { data, saveData, getSubSellerBalances, getSubSellerStatus } = require('./data');
 const M = require('../messages');
 const { baseName, fill } = require('./helpers');
 const { setPositionField } = require('./ticket');
@@ -203,7 +203,14 @@ function reservedSubSellerStock(excludeChannelId = null) {
 }
 
 function availableSubSellerStock(excludeChannelId = null) {
-  return Math.max(0, (data.subSellerStock || 0) - reservedSubSellerStock(excludeChannelId));
+  const onlineBalancesSum = getSubSellerBalances().reduce((sum, b) => {
+    const stk = Math.max(0, Number(b && b.stock) || 0);
+    if (stk <= 0) return sum;
+    if (getSubSellerStatus(b.userId).status === 'offline') return sum;
+    return sum + stk;
+  }, 0);
+  const pool = Math.max(0, Number(data.subSellerPoolStock) || 0);
+  return Math.max(0, onlineBalancesSum + pool - reservedSubSellerStock(excludeChannelId));
 }
 
 function totalAvailableRobux(excludeChannelId = null) {
