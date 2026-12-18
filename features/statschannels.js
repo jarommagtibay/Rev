@@ -16,6 +16,7 @@ const { COLOR, GUILD_ID } = require('../config');
 const client = require('../core/client');
 const { data, saveData, formatPeso, getSubSellerListings } = require('../core/data');
 const { availableStock, availableSubSellerStock } = require('../core/queue');
+const { refreshBotPresence } = require('../core/presence');
 const { EPHEMERAL, isStaff } = require('../core/helpers');
 
 const MIN_RENAME_INTERVAL_MS = 5.5 * 60 * 1000; // 5.5 min (safe under Discord's 2/10min limit)
@@ -223,6 +224,11 @@ async function safeRenameChannel(channel, desiredName, { force = false } = {}) {
 }
 
 async function refreshStatChannels({ force = false } = {}) {
+  // Always keep the bot's live member-list status in sync (even if sidebar voice channels aren't set up)
+  try {
+    refreshBotPresence();
+  } catch {}
+
   const cfg = data.statsChannels;
   if (!cfg || !client.isReady()) {
     return { skipped: true, updated: 0, deferred: 0, created: 0, deleted: 0 };
