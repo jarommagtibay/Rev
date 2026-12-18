@@ -100,10 +100,21 @@ async function markPaymentReceivedUnlocked(message, channel, user) {
     })
   );
 
-  if (entry && isRobuxOrder(embed) && !entry.subSellerRecordId) {
+  if (entry && isRobuxOrder(embed) && !entry.subSellerRecordId && !entry._subSellerPlanDispatched) {
     if (entry.isSubSeller) {
       try {
-        const { forwardTicketToSubSeller } = require('../features/subseller');
+        const { forwardTicketToSubSeller, forwardSubSellerPlan } = require('../features/subseller');
+        if (Array.isArray(entry.subSellerPlan) && entry.subSellerPlan.length > 0) {
+          const planRes = await forwardSubSellerPlan(channel, user);
+          if (planRes && !planRes.error && planRes.records && planRes.records.length > 0) {
+            entry._subSellerPlanDispatched = true;
+            saveData();
+            return { autoForwarded: true, subSellerPlanResult: planRes };
+          }
+          return {
+            autoForwardError: (planRes && planRes.error) || 'Could not auto-forward sub-seller plan.',
+          };
+        }
         const subSellerResult = await forwardTicketToSubSeller(channel, user, { useShopStock: false });
         if (subSellerResult && !subSellerResult.error) {
           return { autoForwarded: true, subSellerResult };
@@ -273,6 +284,13 @@ async function markSentUnlocked(message, channel, guild, user, proof, opts = {})
       }
       subSellerStockUpdated = deductSubSellerStock(deductAmt, user.id || entry.subSellerId);
       entry.subSellerDeliveredAmount = alreadySub + deductAmt;
+      if (
+        opts.planSliceIndex != null &&
+        Array.isArray(entry.subSellerPlan) &&
+        entry.subSellerPlan[opts.planSliceIndex]
+      ) {
+        entry.subSellerPlan[opts.planSliceIndex].sent = true;
+      }
       if (!Array.isArray(entry.subSellerParts)) entry.subSellerParts = [];
       entry.subSellerParts.push({ userId: user.id, username: user.username, amount: deductAmt, sentAt: Date.now() });
 
@@ -374,6 +392,13 @@ async function markSentUnlocked(message, channel, guild, user, proof, opts = {})
       if (deductAmt > 0) {
         subSellerStockUpdated = deductSubSellerStock(deductAmt, user.id || entry.subSellerId);
         entry.subSellerDeliveredAmount = alreadySub + deductAmt;
+        if (
+          opts.planSliceIndex != null &&
+          Array.isArray(entry.subSellerPlan) &&
+          entry.subSellerPlan[opts.planSliceIndex]
+        ) {
+          entry.subSellerPlan[opts.planSliceIndex].sent = true;
+        }
         if (!Array.isArray(entry.subSellerParts)) entry.subSellerParts = [];
         entry.subSellerParts.push({ userId: user.id, username: user.username, amount: deductAmt, sentAt: Date.now() });
       }
@@ -668,13 +693,23 @@ async function runOrderCommand(interaction) {
   if (cmd === M.commandNames.paymentreceived) {
     result = await markPaymentReceived(message, interaction.channel, interaction.user);
     if (result.error) return interaction.editReply(result.error);
+    if (result.autoForwarded && result.subSellerPlanResult) {
+      const pr = result.subSellerPlanResult;
+      const summary = pr.records
+        .map((r) => `${r.subSellerId ? `<@${r.subSellerId}>` : 'Pool'} (**${r.amount.toLocaleString()} R$**)`)
+        .join(' + ');
+      return interaction.editReply(
+        `✅ Payment marked as received.\nAuto-forwarded **${pr.records.length}** separate sub-seller card${pr.records.length === 1 ? '' : 's'}: ${summary}${pr.firstUrl ? ` (${pr.firstUrl})` : ''}.`
+      );
+    }
     if (result.autoForwarded && result.subSellerResult) {
       const rec = result.subSellerResult.record;
       const splitInfo = rec.isSplitOrder
         ? ` (split: **${rec.shopAmount.toLocaleString()} R$** shop + **${rec.amount.toLocaleString()} R$** sub-seller)`
         : '';
+      const msgUrl = (result.subSellerResult.subMsg || result.subSellerResult.sentMsg || {}).url || '';
       return interaction.editReply(
-        `✅ Payment marked as received.\nAuto-forwarded sub-seller order **#${rec.orderId}**${splitInfo} to ${result.subSellerResult.subMsg.url}.`
+        `✅ Payment marked as received.\nAuto-forwarded sub-seller order **#${rec.orderId}**${splitInfo}${msgUrl ? ` to ${msgUrl}` : ''}.`
       );
     }
     if (result.autoForwardError) {

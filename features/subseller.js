@@ -34,6 +34,8 @@ const {
   recordSubSellerPayout,
   getSubSellerLedger,
   settleSubSellerPayouts,
+  SUB_SELLER_MARKUP,
+  getSubSellerCustomerRate,
 } = require('../core/data');
 const { EPHEMERAL, isStaff, orderLabel } = require('../core/helpers');
 const { refreshQueue, availableSubSellerStock, reservedSubSellerStock } = require('../core/queue');
@@ -146,6 +148,19 @@ const commands = [
     )
     .addSubcommand((sub) =>
       sub
+        .setName('rate')
+        .setDescription('Set your own supplier rate per 100 Robux (+₱2 shop fee added for buyers)')
+        .addNumberOption((o) =>
+          o
+            .setName('rate_per_100')
+            .setDescription(`Your payout rate per 100 R$ in ${CURRENCY} (e.g. 40 → buyers pay 42)`)
+            .setRequired(true)
+            .setMinValue(1)
+            .setMaxValue(1000)
+        )
+    )
+    .addSubcommand((sub) =>
+      sub
         .setName('roster')
         .setDescription('Staff only: post or refresh the live Sub-Seller Stock Roster in #sub-seller-channel')
     ),
@@ -235,6 +250,17 @@ const commands = [
         .addAttachmentOption((o) =>
           o.setName('proof').setDescription('Optional GCash/Maya payout receipt screenshot').setRequired(false)
         )
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('reset')
+        .setDescription('Reset/clear a sub-seller’s pending payout to ₱0 after staff has paid them')
+        .addUserOption((o) =>
+          o.setName('seller').setDescription('Sub-seller whose payout was paid').setRequired(true)
+        )
+        .addStringOption((o) =>
+          o.setName('note').setDescription('Optional payment ref or note').setRequired(false).setMaxLength(150)
+        )
     ),
 ];
 
@@ -294,9 +320,14 @@ function buildSubSellerRosterPayload() {
     .filter((b) => (Number(b.stock) || 0) > 0)
     .map((b) => {
       const badge = statusBadge(b.userId);
+      const rateInfo = getSubSellerCustomerRate(b.userId);
+      const rateBadge =
+        rateInfo.supplierRate != null
+          ? ` • \`${CURRENCY}${rateInfo.supplierRate} → ${CURRENCY}${rateInfo.customerRate}/100\``
+          : '';
       const updated = b.updatedAt ? ` *(<t:${Math.floor(b.updatedAt / 1000)}:R>)*` : '';
       const noteText = badge.note ? ` — *"${badge.note}"*` : '';
-      return `${badge.emoji} <@${b.userId}> \`${badge.label}\` — **${Number(b.stock).toLocaleString()} R$**${noteText}${updated}`;
+      return `${badge.emoji} <@${b.userId}> \`${badge.label}\` — **${Number(b.stock).toLocaleString()} R$**${rateBadge}${noteText}${updated}`;
     });
 
   const emptySellers = balances.filter((b) => (Number(b.stock) || 0) <= 0);
@@ -346,7 +377,7 @@ function buildSubSellerRosterPayload() {
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId('subseller_roster_mystock')
-      .setLabel('Update My Stock')
+      .setLabel('Update Stock & Rate')
       .setStyle(ButtonStyle.Primary),
     new ButtonBuilder()
       .setCustomId('subseller_roster_duty')
@@ -748,6 +779,8 @@ async function forwardTicketToSubSeller(channel, forwardedByUser, opts = {}) {
     accountNameOpt = '',
     robuxOpt = null,
     priceOpt = null,
+    planSliceIndex = null,
+    skipAutoFlags = false,
   } = opts;
 
   const resolved = await resolveTicketDetails(channel);
@@ -821,6 +854,7 @@ async function forwardTicketToSubSeller(channel, forwardedByUser, opts = {}) {
     claimedById: null,
     claimedByName: null,
     useShopStock,
+    planSliceIndex,
     forwardedById: forwardedByUser.id,
     forwardedByName: forwardedByUser.username,
     status: 'pending',
@@ -896,7 +930,7 @@ async function forwardTicketToSubSeller(channel, forwardedByUser, opts = {}) {
   }
 
   let stockNote = '';
-  if (resolved.entry && !useShopStock) {
+  if (resolved.entry && !useShopStock && !skipAutoFlags) {
     resolved.entry.isSubSeller = true;
     if (sellerUser) {
       resolved.entry.subSellerId = sellerUser.id;
@@ -911,7 +945,7 @@ async function forwardTicketToSubSeller(channel, forwardedByUser, opts = {}) {
   }
   saveData();
 
-  if (resolved.entry && !useShopStock && channel && channel.guild) {
+  if (resolved.entry && !useShopStock && !skipAutoFlags && channel && channel.guild) {
     await refreshQueue(channel.guild).catch(() => {});
     postStockBoard().catch(() => {});
   }
@@ -925,9 +959,66 @@ async function forwardTicketToSubSeller(channel, forwardedByUser, opts = {}) {
   return {
     record,
     sentMsg,
+    subMsg: sentMsg,
     stockNote,
     unpaidWarning,
   };
+}
+
+// Dispatches separate sub-seller cards for each slice in entry.subSellerPlan (auto-overflow split orders)
+async function forwardSubSellerPlan(channel, forwardedByUser) {
+  const entry = data.queue.find((e) => e.channelId === channel.id);
+  if (!entry || !Array.isArray(entry.subSellerPlan) || entry.subSellerPlan.length === 0) {
+    return { error: 'No sub-seller allocation plan found for this ticket.' };
+  }
+
+  const records = [];
+  let firstUrl = '';
+  const totalSlices = entry.subSellerPlan.length;
+
+  for (let i = 0; i < totalSlices; i++) {
+    const slice = entry.subSellerPlan[i];
+    if (!slice || slice.sent || slice.recordId) continue;
+
+    const sellerUser = slice.sellerId
+      ? { id: slice.sellerId, username: slice.sellerName || 'SubSeller' }
+      : null;
+
+    const sliceNote =
+      totalSlices > 1
+        ? `Auto-split part ${i + 1}/${totalSlices} (${CURRENCY}${slice.supplierRate}/100 R$ supplier rate)`
+        : `Assigned order (${CURRENCY}${slice.supplierRate}/100 R$ supplier rate)`;
+
+    const res = await forwardTicketToSubSeller(channel, forwardedByUser, {
+      sellerUser,
+      robuxOpt: slice.amount,
+      priceOpt: slice.customerPrice,
+      payoutOpt: slice.payoutAmount,
+      noteOpt: sliceNote,
+      useShopStock: false,
+      planSliceIndex: i,
+      skipAutoFlags: true,
+    });
+
+    if (res && !res.error && res.record) {
+      slice.recordId = res.record.id;
+      records.push(res.record);
+      if (!firstUrl && res.sentMsg && res.sentMsg.url) firstUrl = res.sentMsg.url;
+    }
+  }
+
+  if (records.length === 0) {
+    return { error: 'Could not dispatch any sub-seller plan cards.' };
+  }
+
+  saveData();
+  if (channel && channel.guild) {
+    await refreshQueue(channel.guild).catch(() => {});
+    postStockBoard().catch(() => {});
+  }
+  refreshSubSellerRoster().catch(() => {});
+
+  return { records, firstUrl };
 }
 
 async function runSubSellerCommand(interaction) {
@@ -996,6 +1087,21 @@ async function runMyStockCommand(interaction) {
   const sub = interaction.options.getSubcommand();
   const existing = (data.subSellerBalances && data.subSellerBalances[interaction.user.id]) || null;
   const currentOwn = existing ? Math.max(0, Number(existing.stock) || 0) : 0;
+
+  if (sub === 'rate') {
+    const rate = interaction.options.getNumber('rate_per_100');
+    const saved = setSubSellerRate(interaction.user.id, interaction.user.username, rate);
+    const customerRate = Math.round((saved.ratePer100 + SUB_SELLER_MARKUP) * 100) / 100;
+    postStockBoard().catch(() => {});
+    refreshSubSellerRoster().catch(() => {});
+    return interaction.reply({
+      content:
+        `✅ Updated your sub-seller rate:\n` +
+        `• **Your Payout Rate:** **${CURRENCY}${saved.ratePer100} / 100 R$**\n` +
+        `• **Buyer Rate on Stock Board (+${CURRENCY}${SUB_SELLER_MARKUP} shop fee):** **${CURRENCY}${customerRate} / 100 R$**`,
+      flags: EPHEMERAL,
+    });
+  }
 
   if (sub === 'roster') {
     if (!isStaff(interaction.member)) {
@@ -1252,6 +1358,8 @@ async function runPayoutsCommand(interaction) {
     const seller = interaction.options.getUser('seller');
     const rate = interaction.options.getNumber('rate_per_100');
     const res = setSubSellerRate(seller.id, seller.username, rate);
+    postStockBoard().catch(() => {});
+    refreshSubSellerRoster().catch(() => {});
     if (!res) {
       return interaction.reply({
         content: `Cleared custom supplier rate for ${seller}. ${
@@ -1260,8 +1368,9 @@ async function runPayoutsCommand(interaction) {
         flags: EPHEMERAL,
       });
     }
+    const custRate = Math.round((res.ratePer100 + SUB_SELLER_MARKUP) * 100) / 100;
     return interaction.reply({
-      content: `✅ Set supplier rate for ${seller}: **${CURRENCY}${res.ratePer100} per 100 Robux**.`,
+      content: `✅ Set supplier rate for ${seller}: **${CURRENCY}${res.ratePer100}/100 R$** *(Buyer rate: **${CURRENCY}${custRate}/100 R$** with +${CURRENCY}${SUB_SELLER_MARKUP} markup)*.`,
       flags: EPHEMERAL,
     });
   }
@@ -1269,22 +1378,25 @@ async function runPayoutsCommand(interaction) {
   if (sub === 'default_rate') {
     const rate = interaction.options.getNumber('rate_per_100');
     const res = setDefaultSubSellerRate(rate);
+    postStockBoard().catch(() => {});
+    refreshSubSellerRoster().catch(() => {});
     if (!res) {
       return interaction.reply({
         content: 'Cleared the default sub-seller supplier rate.',
         flags: EPHEMERAL,
       });
     }
+    const custRate = Math.round((res + SUB_SELLER_MARKUP) * 100) / 100;
     return interaction.reply({
-      content: `✅ Set default sub-seller supplier rate to **${CURRENCY}${res} per 100 Robux**.`,
+      content: `✅ Set default sub-seller supplier rate to **${CURRENCY}${res}/100 R$** *(Buyer rate: **${CURRENCY}${custRate}/100 R$**)*.`,
       flags: EPHEMERAL,
     });
   }
 
-  if (sub === 'settle') {
+  if (sub === 'settle' || sub === 'reset') {
     const seller = interaction.options.getUser('seller');
     const note = (interaction.options.getString('note') || '').trim();
-    const proof = interaction.options.getAttachment('proof');
+    const proof = sub === 'settle' ? interaction.options.getAttachment('proof') : null;
     if (proof && !(proof.contentType || '').startsWith('image/')) {
       return interaction.reply({
         content: 'Proof attachment must be an image (PNG or JPG).',
@@ -1669,7 +1781,8 @@ async function handleSentButton(interaction) {
       }
       const res = await markSent(target.mainMsg, target.ticketChannel, target.ticketChannel.guild, interaction.user, null, {
         fulfillmentSource: 'subseller',
-        splitAmount: activeSplit ? activeSplit.amount : null,
+        splitAmount: activeSplit ? activeSplit.amount : record.planSliceIndex != null ? record.amount : null,
+        planSliceIndex: record.planSliceIndex != null ? record.planSliceIndex : null,
       });
       if (res && res.error) return interaction.editReply(res.error);
       if (res && res.multiSellerSplit) multiSplitRemaining = res.remainingAmount || 0;
@@ -1840,7 +1953,8 @@ async function handleSentModal(interaction) {
     const proofs = validFiles.map((a) => ({ url: a.url, name: a.name }));
     const res = await markSent(target.mainMsg, target.ticketChannel, target.ticketChannel.guild, interaction.user, proofs, {
       fulfillmentSource: 'subseller',
-      splitAmount: activeSplit ? activeSplit.amount : null,
+      splitAmount: activeSplit ? activeSplit.amount : record.planSliceIndex != null ? record.amount : null,
+      planSliceIndex: record.planSliceIndex != null ? record.planSliceIndex : null,
     });
     if (res && res.error) {
       return interaction.editReply(res.error);
@@ -2210,20 +2324,31 @@ async function handle(interaction) {
         return true;
       }
       const cur = (data.subSellerBalances && data.subSellerBalances[interaction.user.id]?.stock) || 0;
+      const curRate = getSubSellerRate(interaction.user.id);
       const modal = new ModalBuilder()
         .setCustomId('subseller_roster_modal')
-        .setTitle('Update Your Sub-Seller Stock');
+        .setTitle('Update Your Stock & Rate');
+      const stockInput = new TextInputBuilder()
+        .setCustomId('roster_stock_amount')
+        .setLabel('Your Available Robux Stock')
+        .setPlaceholder('e.g. 2500')
+        .setValue(String(cur))
+        .setStyle(TextInputStyle.Short)
+        .setRequired(true)
+        .setMaxLength(10);
+      const rateInput = new TextInputBuilder()
+        .setCustomId('roster_rate_per_100')
+        .setLabel(`Your Rate / 100 R$ (optional, +${CURRENCY}${SUB_SELLER_MARKUP} buyer fee)`)
+        .setPlaceholder('e.g. 40 (buyers pay 42)')
+        .setStyle(TextInputStyle.Short)
+        .setRequired(false)
+        .setMaxLength(8);
+      if (curRate.ratePer100 != null && !curRate.isDefault) {
+        rateInput.setValue(String(curRate.ratePer100));
+      }
       modal.addComponents(
-        new ActionRowBuilder().addComponents(
-          new TextInputBuilder()
-            .setCustomId('roster_stock_amount')
-            .setLabel('Your Exact Available Robux Stock')
-            .setPlaceholder('e.g. 2500')
-            .setValue(String(cur))
-            .setStyle(TextInputStyle.Short)
-            .setRequired(true)
-            .setMaxLength(10)
-        )
+        new ActionRowBuilder().addComponents(stockInput),
+        new ActionRowBuilder().addComponents(rateInput)
       );
       await interaction.showModal(modal);
       return true;
@@ -2256,10 +2381,34 @@ async function handle(interaction) {
       const nextStock = Math.min(10000000, parseInt(raw, 10));
       const prev = (data.subSellerBalances && data.subSellerBalances[interaction.user.id]?.stock) || 0;
       setSubSellerBalance(interaction.user.id, interaction.user.username, nextStock);
+
+      let rateNote = '';
+      let rawRate = '';
+      try {
+        rawRate = (interaction.fields.getTextInputValue('roster_rate_per_100') || '').replace(/,/g, '').trim();
+      } catch {
+        rawRate = '';
+      }
+      if (rawRate) {
+        const parsedRate = parseFloat(rawRate);
+        if (!Number.isFinite(parsedRate) || parsedRate <= 0 || parsedRate > 1000) {
+          await interaction.reply({
+            content: '⚠️ Stock was updated, but rate must be a valid number between 1 and 1000.',
+            flags: EPHEMERAL,
+          });
+          postStockBoard().catch(() => {});
+          refreshSubSellerRoster().catch(() => {});
+          return true;
+        }
+        const savedRate = setSubSellerRate(interaction.user.id, interaction.user.username, parsedRate);
+        const buyerRate = Math.round((savedRate.ratePer100 + SUB_SELLER_MARKUP) * 100) / 100;
+        rateNote = `\n• **Your Rate:** **${CURRENCY}${savedRate.ratePer100}/100 R$** ➔ Buyers pay **${CURRENCY}${buyerRate}/100 R$** (+${CURRENCY}${SUB_SELLER_MARKUP} shop fee)`;
+      }
+
       postStockBoard().catch(() => {});
       refreshSubSellerRoster().catch(() => {});
       await interaction.reply({
-        content: `✅ Updated your sub-seller stock: \`${prev.toLocaleString()} R$\` ➔ **\`${nextStock.toLocaleString()} R$\`**.`,
+        content: `✅ Updated your sub-seller stock: \`${prev.toLocaleString()} R$\` ➔ **\`${nextStock.toLocaleString()} R$\`**.${rateNote}`,
         flags: EPHEMERAL,
       });
       return true;
@@ -2280,4 +2429,4 @@ async function handle(interaction) {
   return false;
 }
 
-module.exports = { commands, handle, forwardTicketToSubSeller, refreshSubSellerRoster };
+module.exports = { commands, handle, forwardTicketToSubSeller, forwardSubSellerPlan, refreshSubSellerRoster };

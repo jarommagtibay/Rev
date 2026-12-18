@@ -19,7 +19,7 @@ const {
 } = require('../config');
 const client = require('../core/client');
 const M = require('../messages');
-const { data, saveData, formatPrice, getLowStockThreshold } = require('../core/data');
+const { data, saveData, formatPrice, getLowStockThreshold, getSubSellerListings } = require('../core/data');
 const { EPHEMERAL, isStaff, fill } = require('../core/helpers');
 const {
   availableStock,
@@ -36,7 +36,28 @@ const commands = [
   new SlashCommandBuilder()
     .setName(M.commandNames.publicstock)
     .setDescription('Staff only: post the Robux stock board publicly in this channel'),
+  new SlashCommandBuilder()
+    .setName('shopstock')
+    .setDescription('Staff only: turn shop stock ON or OFF (even when stock > 0)')
+    .addSubcommand((sub) =>
+      sub.setName('on').setDescription('Turn shop stock ON so customers can buy from shop stock')
+    )
+    .addSubcommand((sub) =>
+      sub.setName('off').setDescription('Turn shop stock OFF (shows unavailable even if stock > 0)')
+    )
+    .addSubcommand((sub) =>
+      sub.setName('status').setDescription('Check whether shop stock is currently ON or OFF')
+    ),
 ];
+
+function formatSubSellerBoardLines(listings) {
+  const active = (listings || []).filter((s) => s.available > 0);
+  if (active.length === 0) return [];
+  return active.slice(0, 12).map((s) => {
+    const rateLabel = s.customerRate != null ? `**${CURRENCY}${s.customerRate} / 100 R$**` : '*Rate unset*';
+    return `• <@${s.userId}> — **${s.available.toLocaleString()} R$** • ${rateLabel}`;
+  });
+}
 
 // Simple stock embed for the private /stock
 function buildStockEmbed() {
@@ -49,8 +70,11 @@ function buildStockEmbed() {
   const subAvail = availableSubSellerStock();
   const subReserved = reservedSubSellerStock();
 
+  const shopEnabled = data.shopStockEnabled !== false;
   let stockText;
-  if (reserved > 0 && avail === 0 && data.stock > 0) {
+  if (!shopEnabled) {
+    stockText = '🔴 Unavailable (Off)';
+  } else if (reserved > 0 && avail === 0 && data.stock > 0) {
     stockText = `0 available\n*(${reserved.toLocaleString()} R$ reserved for customers in line)*`;
   } else if (reserved > 0) {
     stockText = `${avail.toLocaleString()} Robux available\n*(${reserved.toLocaleString()} R$ reserved in line • ${data.stock.toLocaleString()} total)*`;
@@ -80,16 +104,20 @@ function buildStockEmbed() {
     );
 
   if (subTotal > 0 || subReserved > 0) {
+    const listings = getSubSellerListings();
+    const sellerLines = formatSubSellerBoardLines(listings);
     const subText =
-      subReserved > 0 && subAvail === 0 && subTotal > 0
+      sellerLines.length > 0
+        ? `${sellerLines.join('\n')}\n*Total free: ${subAvail.toLocaleString()} R$*`
+        : subReserved > 0 && subAvail === 0 && subTotal > 0
         ? `0 available\n*(${subReserved.toLocaleString()} R$ reserved)*`
         : subReserved > 0
         ? `${subAvail.toLocaleString()} Robux available\n*(${subReserved.toLocaleString()} R$ reserved • ${subTotal.toLocaleString()} total)*`
         : `${subTotal.toLocaleString()} Robux`;
     embed.addFields({
-      name: 'Sub-seller stock',
-      value: subText,
-      inline: true,
+      name: '🤝  Sub-Seller Stock & Rates',
+      value: subText.slice(0, 1024),
+      inline: false,
     });
   }
 
@@ -120,19 +148,27 @@ function buildPublicStock(ping = true) {
   const subAvail = availableSubSellerStock();
   const subReserved = reservedSubSellerStock();
   const totalAvail = totalAvailableRobux();
-  const outOfStock = (data.stock <= 0 && subTotal <= 0) || data.rate <= 0;
+  const shopEnabled = data.shopStockEnabled !== false;
+  const subListings = getSubSellerListings();
+  const hasRatedSubSellers = subListings.some((s) => s.available > 0 && s.customerRate != null);
+  const effectiveShopStock = shopEnabled ? data.stock : 0;
+  const outOfStock = (effectiveShopStock <= 0 && subTotal <= 0) || (data.rate <= 0 && !hasRatedSubSellers);
 
   let description;
   if (!open) description = T.descClosed;
   else if (outOfStock) description = T.descOutOfStock;
-  else if (totalAvail === 0 && (reserved > 0 || subReserved > 0)) {
-    description = `${T.descOpen}\n\n⏳ **All ${(data.stock + subTotal).toLocaleString()} Robux in stock is currently reserved for customers in line.**`;
+  else if (!shopEnabled && subAvail > 0) {
+    description = `⚠️ **Shop Stock is currently unavailable** — order from our available **Sub-Sellers** below!`;
+  } else if (totalAvail === 0 && (reserved > 0 || subReserved > 0)) {
+    description = `${T.descOpen}\n\n⏳ **All ${(effectiveShopStock + subTotal).toLocaleString()} Robux in stock is currently reserved for customers in line.**`;
   } else {
     description = T.descOpen;
   }
 
   let stockBoardText;
-  if (reserved > 0 && avail === 0 && data.stock > 0) {
+  if (!shopEnabled) {
+    stockBoardText = 'Unavailable (Off)';
+  } else if (reserved > 0 && avail === 0 && data.stock > 0) {
     stockBoardText = `0 available\n(${reserved.toLocaleString()} reserved in line)`;
   } else if (reserved > 0) {
     stockBoardText = `${avail.toLocaleString()} Robux\n(${reserved.toLocaleString()} reserved in line)`;
@@ -169,23 +205,28 @@ function buildPublicStock(ping = true) {
   if (T.footer) embed.setFooter({ text: T.footer });
 
   if (subTotal > 0 || subReserved > 0) {
+    const sellerLines = formatSubSellerBoardLines(subListings);
     const subBoardText =
-      subReserved > 0 && subAvail === 0 && subTotal > 0
-        ? `0 available (${subReserved.toLocaleString()} reserved)`
+      sellerLines.length > 0
+        ? `${sellerLines.join('\n')}\n*Total sub-seller available: **${subAvail.toLocaleString()} R$***${
+            subReserved > 0 ? ` *(${subReserved.toLocaleString()} R$ reserved)*` : ''
+          }`
+        : subReserved > 0 && subAvail === 0 && subTotal > 0
+        ? `\`\`\`0 available (${subReserved.toLocaleString()} reserved)\`\`\``
         : subReserved > 0
-        ? `${subAvail.toLocaleString()} Robux (${subReserved.toLocaleString()} reserved)`
-        : `${subTotal.toLocaleString()} Robux`;
+        ? `\`\`\`${subAvail.toLocaleString()} Robux (${subReserved.toLocaleString()} reserved)\`\`\``
+        : `\`\`\`${subTotal.toLocaleString()} Robux\`\`\``;
     embed.addFields({
-      name: '🤝  Sub-Seller Stock',
-      value: `\`\`\`${subBoardText}\`\`\``,
+      name: '🤝  Sub-Seller Stock & Rates',
+      value: subBoardText.slice(0, 1024),
       inline: false,
     });
   }
 
-  // Price list, only for amounts that are still free to order
-  if (!outOfStock && totalAvail > 0) {
+  // Price list, only for amounts that are still free to order from shop stock (when shop stock is enabled & rate set)
+  if (!outOfStock && shopEnabled && avail > 0 && data.rate > 0) {
     const lines = T.priceListAmounts
-      .filter((a) => a <= totalAvail)
+      .filter((a) => a <= avail)
       .map((a) => `${a.toLocaleString().padStart(6)} Robux  →  ${formatPrice(a)}`);
     if (lines.length > 0) {
       embed.addFields({
@@ -303,6 +344,34 @@ async function handle(interaction) {
   }
   if (interaction.commandName === M.commandNames.publicstock) {
     await runPublicStock(interaction);
+    return true;
+  }
+  if (interaction.commandName === 'shopstock') {
+    if (!isStaff(interaction.member)) {
+      await interaction.reply({ content: 'Only staff can toggle shop stock.', flags: EPHEMERAL });
+      return true;
+    }
+    const sub = interaction.options.getSubcommand();
+    if (sub === 'status') {
+      const enabled = data.shopStockEnabled !== false;
+      await interaction.reply({
+        content:
+          `📦 **Shop Stock Status:** ${enabled ? '🟢 **ON** (customers can buy from shop stock)' : '🔴 **OFF** (shows unavailable to customers)'}\n` +
+          `• **Stored Shop Stock:** \`${(data.stock || 0).toLocaleString()} R$\` • **Sub-Seller Stock:** \`${availableSubSellerStock().toLocaleString()} R$\` free`,
+        flags: EPHEMERAL,
+      });
+      return true;
+    }
+    data.shopStockEnabled = sub === 'on';
+    saveData();
+    postStockBoard().catch(() => {});
+    await interaction.reply({
+      content:
+        sub === 'on'
+          ? `🟢 **Shop Stock is now ON** (\`${(data.stock || 0).toLocaleString()} R$\` stored). Public stock board updated!`
+          : `🔴 **Shop Stock is now OFF** (customers will see Shop Stock as unavailable and can pick from Sub-Sellers instead). Stored stock (\`${(data.stock || 0).toLocaleString()} R$\`) is kept safe.`,
+      flags: EPHEMERAL,
+    });
     return true;
   }
   return false;

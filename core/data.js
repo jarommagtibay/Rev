@@ -12,6 +12,7 @@ function loadData() {
     const d = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
     return {
       stock: d.stock || 0,
+      shopStockEnabled: d.shopStockEnabled !== false,
       subSellerStock: typeof d.subSellerStock === 'number' && !isNaN(d.subSellerStock) ? d.subSellerStock : 0,
       rate: d.rate || 0,
       queue: Array.isArray(d.queue) ? d.queue : [],
@@ -81,6 +82,7 @@ function loadData() {
     }
     return {
       stock: 0,
+      shopStockEnabled: true,
       subSellerStock: 0,
       rate: 0,
       queue: [],
@@ -983,6 +985,176 @@ function settleSubSellerPayouts(sellerId, settledByUser, { note = '', proofUrl =
   };
 }
 
+const SUB_SELLER_MARKUP = 2; // +₱2 per 100 R$ added on top of a sub-seller's supplier rate
+
+function getSubSellerCustomerRate(userId) {
+  const rateInfo = getSubSellerRate(userId);
+  if (rateInfo.ratePer100 != null && rateInfo.ratePer100 > 0) {
+    const supplierRate = Math.round(rateInfo.ratePer100 * 100) / 100;
+    const customerRate = Math.round((supplierRate + SUB_SELLER_MARKUP) * 100) / 100;
+    return {
+      supplierRate,
+      customerRate,
+      isDefault: rateInfo.isDefault,
+      hasCustomRate: !rateInfo.isDefault,
+    };
+  }
+  const shopRate = Number(data.rate) || 0;
+  if (shopRate > 0) {
+    const supplierRate = Math.max(0, Math.round((shopRate - SUB_SELLER_MARKUP) * 100) / 100);
+    return {
+      supplierRate,
+      customerRate: shopRate,
+      isDefault: true,
+      hasCustomRate: false,
+    };
+  }
+  return {
+    supplierRate: null,
+    customerRate: null,
+    isDefault: false,
+    hasCustomRate: false,
+  };
+}
+
+function getReservedForSubSeller(sellerId, excludeChannelId = null) {
+  if (!sellerId || !Array.isArray(data.queue)) return 0;
+  let total = 0;
+  for (const e of data.queue) {
+    if (!e || e.onHold || e.type === 'game' || e.type === 'giftcard') continue;
+    if (excludeChannelId && e.channelId === excludeChannelId) continue;
+    if (Array.isArray(e.subSellerPlan) && e.subSellerPlan.length > 0) {
+      for (const s of e.subSellerPlan) {
+        if (s && s.sellerId === sellerId && !s.sent) {
+          total += Math.max(0, Number(s.amount) || 0);
+        }
+      }
+    } else if (e.isSubSeller && !e.subSellerSent && e.subSellerId === sellerId) {
+      const baseAmt = e.isSplitOrder ? Number(e.subSellerAmount) || 0 : Number(e.amount) || 0;
+      const delivered = Math.max(0, Number(e.subSellerDeliveredAmount) || 0);
+      total += Math.max(0, baseAmt - delivered);
+    }
+  }
+  return total;
+}
+
+function getSubSellerListings(excludeChannelId = null) {
+  const balances = getSubSellerBalances();
+  const listings = [];
+  for (const b of balances) {
+    const totalStock = Math.max(0, Number(b.stock) || 0);
+    if (totalStock <= 0) continue;
+    const reserved = getReservedForSubSeller(b.userId, excludeChannelId);
+    const available = Math.max(0, totalStock - reserved);
+    const rateInfo = getSubSellerCustomerRate(b.userId);
+    const statusInfo = getSubSellerStatus(b.userId);
+    listings.push({
+      userId: b.userId,
+      username: b.username || 'SubSeller',
+      stock: totalStock,
+      reserved,
+      available,
+      supplierRate: rateInfo.supplierRate,
+      customerRate: rateInfo.customerRate,
+      hasCustomRate: rateInfo.hasCustomRate,
+      availability: statusInfo.status,
+      updatedAt: b.updatedAt || 0,
+    });
+  }
+  // Sort by lowest customer rate first, then highest available stock
+  listings.sort((a, b) => {
+    const rA = a.customerRate != null ? a.customerRate : 999999;
+    const rB = b.customerRate != null ? b.customerRate : 999999;
+    if (rA !== rB) return rA - rB;
+    return b.available - a.available;
+  });
+  return listings;
+}
+
+function buildSubSellerAllocationPlan(amount, preferredSellerId = null, excludeChannelId = null) {
+  const target = Math.max(0, Math.floor(Number(amount) || 0));
+  const listings = getSubSellerListings(excludeChannelId).filter((s) => s.available > 0 && s.customerRate != null);
+  const poolStock = Math.max(0, Number(data.subSellerPoolStock) || 0);
+
+  // Put preferred seller first, then remaining sellers sorted by lowest customer rate
+  const ordered = [];
+  if (preferredSellerId) {
+    const pref = listings.find((s) => s.userId === preferredSellerId);
+    if (pref) ordered.push(pref);
+  }
+  for (const s of listings) {
+    if (!preferredSellerId || s.userId !== preferredSellerId) {
+      ordered.push(s);
+    }
+  }
+
+  let totalAvailable = ordered.reduce((sum, s) => sum + s.available, 0);
+  if (poolStock > 0 && Number(data.rate) > 0) {
+    totalAvailable += poolStock;
+  }
+
+  if (target <= 0 || target > totalAvailable) {
+    return {
+      enough: false,
+      available: totalAvailable,
+      totalCustomerPrice: 0,
+      totalPayout: 0,
+      slices: [],
+    };
+  }
+
+  let remaining = target;
+  const slices = [];
+
+  for (const s of ordered) {
+    if (remaining <= 0) break;
+    const take = Math.min(s.available, remaining);
+    if (take <= 0) continue;
+    const customerPrice = Math.round(((take * s.customerRate) / 100) * 100) / 100;
+    const payoutAmount = Math.round(((take * s.supplierRate) / 100) * 100) / 100;
+    slices.push({
+      sellerId: s.userId,
+      sellerName: s.username,
+      amount: take,
+      supplierRate: s.supplierRate,
+      customerRate: s.customerRate,
+      customerPrice,
+      payoutAmount,
+      sent: false,
+      recordId: null,
+    });
+    remaining -= take;
+  }
+
+  if (remaining > 0 && poolStock >= remaining && Number(data.rate) > 0) {
+    const cRate = Number(data.rate);
+    const sRate = Math.max(0, Math.round((cRate - SUB_SELLER_MARKUP) * 100) / 100);
+    slices.push({
+      sellerId: null,
+      sellerName: 'Sub-Seller Pool',
+      amount: remaining,
+      supplierRate: sRate,
+      customerRate: cRate,
+      customerPrice: Math.round(((remaining * cRate) / 100) * 100) / 100,
+      payoutAmount: Math.round(((remaining * sRate) / 100) * 100) / 100,
+      sent: false,
+      recordId: null,
+    });
+    remaining = 0;
+  }
+
+  const totalCustomerPrice = Math.round(slices.reduce((sum, sl) => sum + sl.customerPrice, 0));
+  const totalPayout = Math.round(slices.reduce((sum, sl) => sum + sl.payoutAmount, 0) * 100) / 100;
+
+  return {
+    enough: remaining === 0 && slices.length > 0,
+    available: totalAvailable,
+    totalCustomerPrice,
+    totalPayout,
+    slices,
+  };
+}
+
 recomputeSubSellerStock();
 
 module.exports = {
@@ -1032,4 +1204,9 @@ module.exports = {
   recordSubSellerPayout,
   getSubSellerLedger,
   settleSubSellerPayouts,
+  SUB_SELLER_MARKUP,
+  getSubSellerCustomerRate,
+  getReservedForSubSeller,
+  getSubSellerListings,
+  buildSubSellerAllocationPlan,
 };

@@ -384,10 +384,11 @@ function buildStaffHelpEmbed() {
         name: '🔍  AI, Lookup & Receipt Tools',
         value:
           '• `/config <view|set> [stock] [subseller_stock] [subseller] [rate] [express] [lowstock] [reserved]` — View or update all shop/sub-seller config live\n' +
+          '• `/shopstock <on|off|status>` — Turn shop stock ON or OFF (even when stock > 0)\n' +
           '• `/subseller [seller] [payout] [note]` — Forward buyer order to sub-seller channel\n' +
-          '• `/mystock <view|set|add|remove|roster>` — Sub-seller stock & live `#sub-seller-channel` roster\n' +
+          '• `/mystock <view|set|add|remove|rate|roster>` — Sub-seller stock, self-set rate (+₱2 buyer markup) & live roster\n' +
           '• `/subduty <ready|busy|offline|view>` — Sub-seller availability status for targeted pings\n' +
-          '• `/payouts <view|rate|default_rate|settle>` & `/mypayout` — Sub-seller supplier rates, unpaid payouts & profit margins\n' +
+          '• `/payouts <view|rate|default_rate|settle|reset>` & `/mypayout` — Sub-seller rates, unpaid payouts & profit margins\n' +
           '• `/concierge <setup|status|post-welcome|test-hype>` & `/ask` — Rev AI Shop Concierge & big-order hype\n' +
           '• `/card [user]` — Collectible VIP Buyer Card PNG\n' +
           '• `/find [order] [user] [robloxname]` — Look up orders, receipts, and customer details\n' +
@@ -474,10 +475,10 @@ function buildSubSellerHelpPayload(user, member, topic = 'quickstart') {
         .setDescription(`${statusBanner}\n\nKeep your stock and status updated so the bot only pings you when you're free and have enough Robux!`)
         .addFields(
           {
-            name: '📦  Updating Your Stock (2 Easy Ways)',
+            name: '📦  Updating Your Stock & Rate (2 Easy Ways)',
             value:
-              '• **Easiest:** Tap **Update My Stock** right below (or on the Live Stock Roster) and type your exact Robux.\n' +
-              '• **Commands:** `/mystock set <amount>`, `/mystock add <amount>`, `/mystock remove <amount>`, or `/mystock view`.',
+              '• **Easiest (1 Tap):** Tap **Update Stock & Rate** right below (or on the Live Stock Roster) to set both your Robux stock and your rate per 100 R$ in one popup!\n' +
+              '• **Commands:** `/mystock set <amount>`, `/mystock rate <rate>` *(shop adds +₱2 for buyers automatically)*, `/mystock add/remove/view`.',
           },
           {
             name: '🟢  Availability Status (No More Spam Pings)',
@@ -567,10 +568,11 @@ function buildSubSellerHelpPayload(user, member, topic = 'quickstart') {
           {
             name: '💸  Rates & Payout Settlements',
             value:
-              '• `/payouts rate seller:@user rate_per_100:<₱>` — Set a sub-seller’s supplier rate\n' +
+              '• `/shopstock <on|off|status>` — Turn shop stock ON or OFF (shows unavailable when OFF)\n' +
+              '• `/payouts rate seller:@user rate_per_100:<₱>` — Set a sub-seller’s supplier rate (+₱2 added for buyers)\n' +
               '• `/payouts default_rate rate_per_100:<₱>` — Set fallback supplier rate\n' +
               '• `/payouts view [seller:@user]` — View unpaid balances & shop profit margins\n' +
-              '• `/payouts settle seller:@user [note] [proof]` — Mark paid & DM receipt slip',
+              '• `/payouts settle` or `/payouts reset` — Clear/reset pending payout to ₱0 when paid',
           }
         )
         .setFooter({ text: 'Staff-only section • Revéux Shop' });
@@ -628,7 +630,7 @@ function buildSubSellerHelpPayload(user, member, topic = 'quickstart') {
   const actionRow = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId('subseller_roster_mystock')
-      .setLabel('📦 Update Stock')
+      .setLabel('📦 Update Stock & Rate')
       .setStyle(ButtonStyle.Primary),
     new ButtonBuilder()
       .setCustomId(`subseller_help_duty:${topic}`)

@@ -5,6 +5,7 @@ const {
   ButtonStyle,
   EmbedBuilder,
   ModalBuilder,
+  StringSelectMenuBuilder,
   TextInputBuilder,
   TextInputStyle,
 } = require('discord.js');
@@ -20,6 +21,8 @@ const {
   getSavedAccount,
   saveUserAccount,
   clearSavedAccount,
+  getSubSellerListings,
+  buildSubSellerAllocationPlan,
 } = require('../core/data');
 const { EPHEMERAL, parseOrderAmount, ticketLimitMessage } = require('../core/helpers');
 const {
@@ -31,6 +34,8 @@ const {
 } = require('../core/ticket');
 const {
   refreshQueue,
+  availableStock,
+  availableSubSellerStock,
   totalAvailableRobux,
   computeRobuxAllocation,
   notEnoughStockMessage,
@@ -46,7 +51,16 @@ const commands = [];
 // Returns a message if nobody can order right now, otherwise null.
 // Stock that is already taken by orders waiting in the queue does not count.
 function stockBlockMessage() {
-  if ((data.stock <= 0 && (data.subSellerStock || 0) <= 0) || data.rate <= 0) {
+  const availShop = availableStock();
+  const availSub = availableSubSellerStock();
+  const ratedSubs = getSubSellerListings().filter((s) => s.available > 0 && s.customerRate != null);
+  const canBuyShop = availShop > 0 && data.rate > 0;
+  const canBuySub = availSub > 0 && (ratedSubs.length > 0 || data.rate > 0);
+
+  if (!canBuyShop && !canBuySub) {
+    if ((data.stock > 0 && data.shopStockEnabled !== false) || (data.subSellerStock || 0) > 0) {
+      return 'All of our Robux stock is currently reserved by orders in the queue. Please check back later.';
+    }
     return 'Sorry, we are out of Robux stock right now. Please check back later.';
   }
   if (totalAvailableRobux() <= 0) {
@@ -55,35 +69,76 @@ function stockBlockMessage() {
   return null;
 }
 
+function buildSubSellerSelectRow(listings) {
+  const options = [
+    {
+      label: '⚡ Auto-Pick Lowest Rate',
+      description: 'Automatically uses the cheapest available sub-seller(s)',
+      value: 'auto',
+    },
+    ...listings.slice(0, 24).map((s) => ({
+      label: `${s.username} — ${CURRENCY}${s.customerRate}/100 R$`.slice(0, 100),
+      description: `${s.available.toLocaleString()} Robux available • Auto-overflows if order is larger`.slice(0, 100),
+      value: s.userId,
+    })),
+  ];
+
+  return new ActionRowBuilder().addComponents(
+    new StringSelectMenuBuilder()
+      .setCustomId('buy_pick_subseller')
+      .setPlaceholder('🤝 Choose a Sub-Seller (sorted by lowest rate)...')
+      .addOptions(options)
+  );
+}
+
 function buildChoicePayload(userId) {
   const saved = getSavedAccount(userId, 'robux');
-  const choiceRow = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId('buy_by_robux')
-      .setLabel('Order by Robux amount')
-      .setStyle(ButtonStyle.Danger),
-    new ButtonBuilder()
-      .setCustomId('buy_by_price')
-      .setLabel(`Order by price (${CURRENCY})`)
-      .setStyle(ButtonStyle.Danger)
-  );
+  const availShop = availableStock();
+  const shopEnabled = data.shopStockEnabled !== false;
+  const shopUnavailable = !shopEnabled || availShop <= 0 || data.rate <= 0;
+  const subListings = getSubSellerListings().filter((s) => s.available > 0 && s.customerRate != null);
 
-  const components = [choiceRow];
-  let content = 'How do you want to order?';
+  const components = [];
+  let content = '';
+
+  if (shopUnavailable && subListings.length > 0) {
+    content =
+      `⚠️ **Our Shop Stock is currently unavailable.**\n` +
+      `You can still order from our **Sub-Sellers** below! Pick a sub-seller, then enter how much Robux you want.\n` +
+      `*(If your order is bigger than their stock, the remaining Robux will automatically pick the next cheapest sub-seller!)*`;
+    components.push(buildSubSellerSelectRow(subListings));
+  } else {
+    const choiceRow = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('buy_by_robux')
+        .setLabel('Order by Robux amount')
+        .setStyle(ButtonStyle.Danger),
+      new ButtonBuilder()
+        .setCustomId('buy_by_price')
+        .setLabel(`Order by price (${CURRENCY})`)
+        .setStyle(ButtonStyle.Danger)
+    );
+    components.push(choiceRow);
+    content = 'How do you want to order?';
+
+    if (subListings.length > 0) {
+      content += `\n*Or pick a specific **Sub-Seller** from the dropdown below:*`;
+      components.push(buildSubSellerSelectRow(subListings));
+    }
+  }
 
   if (saved && saved.username) {
     const reorderAmount = Number(saved.lastAmount) || 0;
-    const reorderPrice = reorderAmount > 0 ? formatPeso(robuxPrice(reorderAmount)) : '';
-    content =
-      `How do you want to order?\n\n` +
-      `💾 **Saved Roblox Account:** **${saved.name}** (\`@${saved.username}\`)` +
-      (reorderAmount > 0
+    const reorderPrice = !shopUnavailable && reorderAmount > 0 ? formatPeso(robuxPrice(reorderAmount)) : '';
+    content +=
+      `\n\n💾 **Saved Roblox Account:** **${saved.name}** (\`@${saved.username}\`)` +
+      (reorderPrice
         ? `\n• **Last Order:** **${reorderAmount.toLocaleString()} Robux** (${reorderPrice} at current rate)`
         : '') +
-      `\n*Tip: The buttons below automatically pre-fill your saved account, or use 1-Click Reorder!*`;
+      `\n*Tip: Forms automatically pre-fill your saved account!*`;
 
     const savedRow = new ActionRowBuilder();
-    if (reorderAmount > 0) {
+    if (!shopUnavailable && reorderAmount > 0) {
       savedRow.addComponents(
         new ButtonBuilder()
           .setCustomId('buy_robux_reorder')
@@ -143,7 +198,7 @@ async function showChoice(interaction) {
 }
 
 // Choice button -> show the form for the chosen option
-async function showForm(interaction, presetRobuxAmount = null) {
+async function showForm(interaction, presetRobuxAmount = null, preferredSubSellerId = null) {
   if (hasUnvouchedBuyer(interaction.user.id)) {
     const buyer = getUnvouchedBuyer(interaction.user.id);
     return interaction.reply({
@@ -175,11 +230,23 @@ async function showForm(interaction, presetRobuxAmount = null) {
     return interaction.reply({ content: limitMessage, flags: EPHEMERAL });
   }
 
-  const mode = presetRobuxAmount !== null || interaction.customId === 'buy_by_robux' ? 'robux' : 'price';
+  const isSubPick = preferredSubSellerId !== null;
+  const mode = isSubPick
+    ? 'subseller'
+    : presetRobuxAmount !== null || interaction.customId === 'buy_by_robux'
+    ? 'robux'
+    : 'price';
+
+  const modalId = isSubPick ? `robux_form:subseller:${preferredSubSellerId}` : `robux_form:${mode}`;
+  const modalTitle = isSubPick
+    ? 'Order Robux (Sub-Seller)'
+    : mode === 'robux'
+    ? 'Order by Robux amount'
+    : 'Order by price';
 
   const modal = new ModalBuilder()
-    .setCustomId(`robux_form:${mode}`)
-    .setTitle(mode === 'robux' ? 'Order by Robux amount' : 'Order by price');
+    .setCustomId(modalId)
+    .setTitle(modalTitle);
 
   const saved = getSavedAccount(interaction.user.id, 'robux');
 
@@ -201,8 +268,8 @@ async function showForm(interaction, presetRobuxAmount = null) {
 
   const valueInput = new TextInputBuilder()
     .setCustomId('amount_value')
-    .setLabel(mode === 'robux' ? 'How much Robux?' : `How much do you want to pay (${CURRENCY})?`)
-    .setPlaceholder(mode === 'robux' ? 'e.g. 1000' : 'e.g. 350')
+    .setLabel(mode === 'price' ? `How much do you want to pay (${CURRENCY})?` : 'How much Robux?')
+    .setPlaceholder(mode === 'price' ? 'e.g. 350' : 'e.g. 500')
     .setStyle(TextInputStyle.Short)
     .setRequired(true)
     .setMaxLength(10);
@@ -239,7 +306,10 @@ async function showForm(interaction, presetRobuxAmount = null) {
 }
 
 // Shared ticket creation for both modal form submission and 1-Click Reorder
-async function openRobuxTicket(interaction, { name, username, amount, promoCode = '', isExpress = false }) {
+async function openRobuxTicket(
+  interaction,
+  { name, username, amount, promoCode = '', isExpress = false, preferredSubSellerId = null }
+) {
   if (hasUnvouchedBuyer(interaction.user.id)) {
     const buyer = getUnvouchedBuyer(interaction.user.id);
     return interaction.reply({
@@ -262,11 +332,9 @@ async function openRobuxTicket(interaction, { name, username, amount, promoCode 
     return interaction.reply({ content: SHOP_CLOSED_TEXT, flags: EPHEMERAL });
   }
 
-  if ((data.stock <= 0 && (data.subSellerStock || 0) <= 0) || data.rate <= 0) {
-    return interaction.reply({
-      content: 'Sorry, we are out of Robux stock right now. Please check back later.',
-      flags: EPHEMERAL,
-    });
+  const blockMsg = stockBlockMessage();
+  if (blockMsg) {
+    return interaction.reply({ content: blockMsg, flags: EPHEMERAL });
   }
 
   const limitMessage = ticketLimitMessage(interaction.guild, interaction.user.id, 'robux', 'Robux');
@@ -274,8 +342,44 @@ async function openRobuxTicket(interaction, { name, username, amount, promoCode 
     return interaction.reply({ content: limitMessage, flags: EPHEMERAL });
   }
 
-  // The price is decided ONCE here and saved on the queue entry, so a later rate change never reprices it
-  const basePrice = robuxPrice(amount);
+  // Decide allocation & pricing (Sub-seller direct pick / shop stock OFF -> per-seller rate + ₱2 auto-overflow)
+  const forceSubSeller = preferredSubSellerId !== null || availableStock() <= 0;
+  let initialAlloc = null;
+  let initialPlan = null;
+  let basePrice = 0;
+
+  if (forceSubSeller) {
+    const prefId = preferredSubSellerId && preferredSubSellerId !== 'auto' ? preferredSubSellerId : null;
+    initialPlan = buildSubSellerAllocationPlan(amount, prefId);
+    if (!initialPlan.enough) {
+      return interaction.reply({ content: notEnoughStockMessage(initialPlan.available), flags: EPHEMERAL });
+    }
+    basePrice = initialPlan.totalCustomerPrice;
+    initialAlloc = {
+      enough: true,
+      available: initialPlan.available,
+      shopAmount: 0,
+      subSellerAmount: amount,
+      isSubSeller: true,
+      isSplitOrder: false,
+    };
+  } else {
+    initialAlloc = computeRobuxAllocation(amount);
+    if (!initialAlloc.enough) {
+      return interaction.reply({ content: notEnoughStockMessage(initialAlloc.available), flags: EPHEMERAL });
+    }
+    if (initialAlloc.isSplitOrder && initialAlloc.subSellerAmount > 0) {
+      const subPlan = buildSubSellerAllocationPlan(initialAlloc.subSellerAmount, null);
+      if (subPlan.enough) {
+        initialPlan = subPlan;
+        basePrice = robuxPrice(initialAlloc.shopAmount) + subPlan.totalCustomerPrice;
+      } else {
+        basePrice = robuxPrice(amount);
+      }
+    } else {
+      basePrice = robuxPrice(amount);
+    }
+  }
 
   // Validate promo code discount if provided (do NOT consume uses until ticket is queued)
   let price = basePrice;
@@ -301,11 +405,6 @@ async function openRobuxTicket(interaction, { name, username, amount, promoCode 
   if (isExpress) {
     price += expressFee;
     expressNote = ` (+${CURRENCY}${expressFee} Express)`;
-  }
-
-  const initialAlloc = computeRobuxAllocation(amount);
-  if (!initialAlloc.enough) {
-    return interaction.reply({ content: notEnoughStockMessage(initialAlloc.available), flags: EPHEMERAL });
   }
 
   await interaction.deferReply({ flags: EPHEMERAL });
@@ -356,6 +455,21 @@ async function openRobuxTicket(interaction, { name, username, amount, promoCode 
       });
     }
 
+    if (initialPlan && initialPlan.slices.length > 0) {
+      const sliceLines = initialPlan.slices.map((s) => {
+        const who = s.sellerId ? `<@${s.sellerId}>` : s.sellerName;
+        return `• ${who}: **${s.amount.toLocaleString()} R$** (${CURRENCY}${s.customerRate}/100 R$ = **${formatPeso(s.customerPrice)}**)`;
+      });
+      if (initialPlan.slices.length > 1) {
+        sliceLines.push('*Auto-split across sub-sellers — each seller will send their portion separately!*');
+      }
+      embed.addFields({
+        name: '🤝  Sub-Seller Breakdown',
+        value: sliceLines.join('\n').slice(0, 1024),
+        inline: false,
+      });
+    }
+
     if (isExpress) {
       embed.addFields({
         name: '⚡  Priority Level',
@@ -397,10 +511,33 @@ async function openRobuxTicket(interaction, { name, username, amount, promoCode 
   }
 
   // Check stock & promo availability once more right before committing to the queue
-  const alloc = computeRobuxAllocation(amount);
-  if (!alloc.enough) {
-    await channel.delete().catch(() => { });
-    return interaction.editReply(notEnoughStockMessage(alloc.available));
+  let alloc = null;
+  let finalPlan = null;
+  if (forceSubSeller) {
+    const prefId = preferredSubSellerId && preferredSubSellerId !== 'auto' ? preferredSubSellerId : null;
+    finalPlan = buildSubSellerAllocationPlan(amount, prefId);
+    if (!finalPlan.enough) {
+      await channel.delete().catch(() => {});
+      return interaction.editReply(notEnoughStockMessage(finalPlan.available));
+    }
+    alloc = {
+      enough: true,
+      available: finalPlan.available,
+      shopAmount: 0,
+      subSellerAmount: amount,
+      isSubSeller: true,
+      isSplitOrder: false,
+    };
+  } else {
+    alloc = computeRobuxAllocation(amount);
+    if (!alloc.enough) {
+      await channel.delete().catch(() => {});
+      return interaction.editReply(notEnoughStockMessage(alloc.available));
+    }
+    if (alloc.isSplitOrder && alloc.subSellerAmount > 0) {
+      const subPlan = buildSubSellerAllocationPlan(alloc.subSellerAmount, null);
+      if (subPlan.enough) finalPlan = subPlan;
+    }
   }
   if (appliedPromo) {
     const promoRecheck = applyPromoDiscount(promoCode, basePrice, interaction.user.id);
@@ -410,6 +547,9 @@ async function openRobuxTicket(interaction, { name, username, amount, promoCode 
     }
     commitPromoUse(appliedPromo, interaction.user.id);
   }
+
+  const planSlices = finalPlan ? finalPlan.slices : null;
+  const singlePlanSeller = planSlices && planSlices.length === 1 ? planSlices[0] : null;
 
   const entry = {
     orderId,
@@ -432,6 +572,9 @@ async function openRobuxTicket(interaction, { name, username, amount, promoCode 
     isSplitOrder: alloc.isSplitOrder,
     shopAmount: alloc.shopAmount,
     subSellerAmount: alloc.subSellerAmount,
+    subSellerId: singlePlanSeller ? singlePlanSeller.sellerId : null,
+    subSellerName: singlePlanSeller ? singlePlanSeller.sellerName : null,
+    subSellerPlan: planSlices,
     shopSent: false,
     subSellerSent: false,
   };
@@ -502,7 +645,9 @@ async function openRobuxTicket(interaction, { name, username, amount, promoCode 
 
 // Order form submitted -> create the private ticket channel + join the queue
 async function createTicket(interaction) {
-  const mode = interaction.customId.split(':')[1];
+  const parts = interaction.customId.split(':');
+  const mode = parts[1];
+  const preferredSubSellerId = mode === 'subseller' ? parts[2] || 'auto' : null;
   const name = interaction.fields.getTextInputValue('account_name').trim();
   const username = interaction.fields.getTextInputValue('account_username').trim();
   const value = interaction.fields.getTextInputValue('amount_value');
@@ -510,20 +655,31 @@ async function createTicket(interaction) {
   const expressVal = (interaction.fields.getTextInputValue('express_delivery') || '').trim().toUpperCase();
   const isExpress = expressVal === 'YES' || expressVal === 'Y';
 
-  const parsed = parseOrderAmount(
-    mode === 'robux' ? value : '',
-    mode === 'price' ? value : ''
-  );
-  if (parsed.error) {
-    return interaction.reply({ content: parsed.error, flags: EPHEMERAL });
+  let amount;
+  if (mode === 'subseller') {
+    const cleanNum = String(value || '').replace(/,/g, '').trim();
+    if (!/^\d+$/.test(cleanNum) || parseInt(cleanNum, 10) < 1) {
+      return interaction.reply({ content: 'Please enter a valid Robux amount (whole number, e.g. 500).', flags: EPHEMERAL });
+    }
+    amount = parseInt(cleanNum, 10);
+  } else {
+    const parsed = parseOrderAmount(
+      mode === 'robux' ? value : '',
+      mode === 'price' ? value : ''
+    );
+    if (parsed.error) {
+      return interaction.reply({ content: parsed.error, flags: EPHEMERAL });
+    }
+    amount = parsed.amount;
   }
 
   return openRobuxTicket(interaction, {
     name,
     username,
-    amount: parsed.amount,
+    amount,
     promoCode,
     isExpress,
+    preferredSubSellerId,
   });
 }
 
@@ -562,6 +718,12 @@ async function handle(interaction) {
     await interaction.update({
       ...buildChoicePayload(interaction.user.id),
     });
+    return true;
+  }
+
+  if (interaction.isStringSelectMenu() && interaction.customId === 'buy_pick_subseller') {
+    const picked = interaction.values[0] || 'auto';
+    await showForm(interaction, null, picked);
     return true;
   }
 

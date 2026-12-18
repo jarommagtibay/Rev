@@ -158,6 +158,9 @@ function entryShopReserve(e) {
 
 function entrySubSellerReserve(e) {
   if (!e || e.type === 'game' || e.type === 'giftcard' || e.onHold) return 0;
+  if (Array.isArray(e.subSellerPlan) && e.subSellerPlan.length > 0) {
+    return e.subSellerPlan.reduce((sum, s) => sum + (s && !s.sent ? Math.max(0, Number(s.amount) || 0) : 0), 0);
+  }
   const delivered = Math.max(0, Number(e.subSellerDeliveredAmount) || 0);
   if (e.isSplitOrder) {
     return e.subSellerSent ? 0 : Math.max(0, (Number(e.subSellerAmount) || 0) - delivered);
@@ -187,7 +190,9 @@ function reservedStock(excludeChannelId = null) {
 }
 
 // Remaining Robux stock still free to order from shop stock.
+// Returns 0 when shop stock is toggled OFF via /shopstock off.
 function availableStock(excludeChannelId = null) {
+  if (data.shopStockEnabled === false) return 0;
   return Math.max(0, data.stock - reservedStock(excludeChannelId));
 }
 
