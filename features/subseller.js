@@ -7,6 +7,7 @@ const {
   ButtonBuilder,
   ButtonStyle,
   EmbedBuilder,
+  Events,
   FileUploadBuilder,
   LabelBuilder,
   ModalBuilder,
@@ -2527,5 +2528,229 @@ async function handle(interaction) {
 
   return false;
 }
+
+// ---------- Zero-Command Mobile-Friendly Quick Updates in #sub-sellers ----------
+// Lets sub-sellers type short messages directly in SUB_SELLER_CHANNEL_ID instead of slash commands:
+//   "500 @ 40" / "500 at 40" -> set stock to 500 R$ & supplier rate to ₱40/100 (buyers pay ₱42/100)
+//   "+300" / "-200"          -> add/remove Robux stock
+//   "stock 500" / "500 r$"   -> set stock to 500 R$
+//   "@40" / "rate 40"        -> set supplier rate to ₱40/100
+//   "ready" / "busy"         -> switch availability status
+//   "off @seller" (staff)    -> staff-only offline toggle
+//   "mystock" / "mypayout"   -> quick status check
+function parseQuickSubSellerMessage(raw) {
+  const text = String(raw || '').trim();
+  if (!text || text.length > 60 || text.includes('\n') || /https?:\/\//i.test(text)) return null;
+
+  // 1. Stock + Rate: "500 @ 40", "1,200 r$ @ 42", "500 at 40"
+  let m = text.match(/^(\d[\d,]*)\s*(?:r\$|robux)?\s*(?:@|at)\s*₱?\s*(\d+(?:\.\d{1,2})?)$/i);
+  if (m) {
+    return {
+      kind: 'stock_and_rate',
+      stock: parseInt(m[1].replace(/,/g, ''), 10),
+      rate: parseFloat(m[2]),
+    };
+  }
+
+  // 2. Delta Stock: "+300", "-200", "+500 r$"
+  m = text.match(/^([+-])\s*(\d[\d,]*)\s*(?:r\$|robux)?$/i);
+  if (m) {
+    return {
+      kind: 'delta_stock',
+      sign: m[1] === '+' ? 1 : -1,
+      amount: parseInt(m[2].replace(/,/g, ''), 10),
+    };
+  }
+
+  // 3. Set Stock only: "stock 500", "set 500", "=500", "500 r$", "500 robux"
+  m = text.match(/^(?:(?:stock|set)\s+|=)(\d[\d,]*)\s*(?:r\$|robux)?$/i) || text.match(/^(\d[\d,]*)\s*(?:r\$|robux)$/i);
+  if (m) {
+    return {
+      kind: 'set_stock',
+      stock: parseInt(m[1].replace(/,/g, ''), 10),
+    };
+  }
+
+  // 4. Set Rate only: "@40", "@ 42.5", "rate 40"
+  m = text.match(/^(?:@|rate\s+)₱?\s*(\d+(?:\.\d{1,2})?)$/i);
+  if (m) {
+    return {
+      kind: 'set_rate',
+      rate: parseFloat(m[1]),
+    };
+  }
+
+  // 5. Status switch: "ready", "busy", "off", "off @user"
+  m = text.match(/^(ready|on|online|available|busy|brb|off|offline)(?:\s+<@!?(\d+)>)?$/i);
+  if (m) {
+    const word = m[1].toLowerCase();
+    const status =
+      word === 'busy' || word === 'brb'
+        ? 'busy'
+        : word === 'off' || word === 'offline'
+        ? 'offline'
+        : 'ready';
+    return {
+      kind: 'status',
+      status,
+      targetUserId: m[2] || null,
+    };
+  }
+
+  // 6. Quick info: "mystock" / "mypayout"
+  m = text.match(/^(mystock|mypayout|payout)$/i);
+  if (m) {
+    return { kind: m[1].toLowerCase() === 'mystock' ? 'check_stock' : 'check_payout' };
+  }
+
+  return null;
+}
+
+function sendTempQuickReply(message, content, deleteAfterMs = 12000) {
+  message
+    .reply({ content, allowedMentions: { repliedUser: false, parse: [] } })
+    .then((m) => {
+      const t = setTimeout(() => m.delete().catch(() => {}), deleteAfterMs);
+      if (typeof t.unref === 'function') t.unref();
+    })
+    .catch(() => {});
+}
+
+client.on(Events.MessageCreate, async (message) => {
+  if (!SUB_SELLER_CHANNEL_ID) return;
+  if (!message.guild || message.author.bot) return;
+  if (message.channel.id !== SUB_SELLER_CHANNEL_ID) return;
+
+  const parsed = parseQuickSubSellerMessage(message.content);
+  if (!parsed) return;
+
+  const staff = isStaff(message.member);
+  if (!isAuthorizedSubSeller(message.member, message.author.id, null)) return;
+
+  try {
+    if (parsed.kind === 'stock_and_rate') {
+      if (!Number.isFinite(parsed.stock) || parsed.stock < 0 || parsed.stock > 10000000) {
+        return sendTempQuickReply(message, '⚠️ Stock must be between `0` and `10,000,000`.', 8000);
+      }
+      if (!Number.isFinite(parsed.rate) || parsed.rate <= 0 || parsed.rate > 1000) {
+        return sendTempQuickReply(message, '⚠️ Rate must be between `1` and `1000` per 100 R$.', 8000);
+      }
+      const prev = (data.subSellerBalances && data.subSellerBalances[message.author.id]?.stock) || 0;
+      setSubSellerBalance(message.author.id, message.author.username, parsed.stock);
+      const savedRate = setSubSellerRate(message.author.id, message.author.username, parsed.rate);
+      const buyerRate = Math.round((savedRate.ratePer100 + SUB_SELLER_MARKUP) * 100) / 100;
+      postStockBoard().catch(() => {});
+      refreshSubSellerRoster().catch(() => {});
+      message.react('✅').catch(() => {});
+      return sendTempQuickReply(
+        message,
+        `✅ **${message.author.username}** updated: Stock \`${prev.toLocaleString()} R$\` ➔ **\`${parsed.stock.toLocaleString()} R$\`** • Rate **${CURRENCY}${savedRate.ratePer100}/100** *(Buyers: **${CURRENCY}${buyerRate}/100**)*`
+      );
+    }
+
+    if (parsed.kind === 'set_stock') {
+      if (!Number.isFinite(parsed.stock) || parsed.stock < 0 || parsed.stock > 10000000) {
+        return sendTempQuickReply(message, '⚠️ Stock must be between `0` and `10,000,000`.', 8000);
+      }
+      const prev = (data.subSellerBalances && data.subSellerBalances[message.author.id]?.stock) || 0;
+      setSubSellerBalance(message.author.id, message.author.username, parsed.stock);
+      postStockBoard().catch(() => {});
+      refreshSubSellerRoster().catch(() => {});
+      message.react('✅').catch(() => {});
+      return sendTempQuickReply(
+        message,
+        `✅ **${message.author.username}** stock: \`${prev.toLocaleString()} R$\` ➔ **\`${parsed.stock.toLocaleString()} R$\`**`
+      );
+    }
+
+    if (parsed.kind === 'delta_stock') {
+      if (!Number.isFinite(parsed.amount) || parsed.amount <= 0 || parsed.amount > 10000000) {
+        return sendTempQuickReply(message, '⚠️ Enter a valid positive Robux amount.', 8000);
+      }
+      const prev = (data.subSellerBalances && data.subSellerBalances[message.author.id]?.stock) || 0;
+      const next = Math.max(0, Math.min(10000000, prev + parsed.sign * parsed.amount));
+      setSubSellerBalance(message.author.id, message.author.username, next);
+      postStockBoard().catch(() => {});
+      refreshSubSellerRoster().catch(() => {});
+      message.react('✅').catch(() => {});
+      const signStr = parsed.sign > 0 ? `+${parsed.amount.toLocaleString()}` : `-${parsed.amount.toLocaleString()}`;
+      return sendTempQuickReply(
+        message,
+        `✅ **${message.author.username}** stock (${signStr} R$): \`${prev.toLocaleString()} R$\` ➔ **\`${next.toLocaleString()} R$\`**`
+      );
+    }
+
+    if (parsed.kind === 'set_rate') {
+      if (!Number.isFinite(parsed.rate) || parsed.rate <= 0 || parsed.rate > 1000) {
+        return sendTempQuickReply(message, '⚠️ Rate must be between `1` and `1000` per 100 R$.', 8000);
+      }
+      const savedRate = setSubSellerRate(message.author.id, message.author.username, parsed.rate);
+      const buyerRate = Math.round((savedRate.ratePer100 + SUB_SELLER_MARKUP) * 100) / 100;
+      postStockBoard().catch(() => {});
+      refreshSubSellerRoster().catch(() => {});
+      message.react('✅').catch(() => {});
+      return sendTempQuickReply(
+        message,
+        `✅ **${message.author.username}** rate set to **${CURRENCY}${savedRate.ratePer100}/100 R$** *(Buyers pay **${CURRENCY}${buyerRate}/100 R$**)*`
+      );
+    }
+
+    if (parsed.kind === 'status') {
+      if (parsed.status === 'offline' && !staff) {
+        return sendTempQuickReply(
+          message,
+          '🔒 Only **staff** can turn a sub-seller **Offline**. Type `busy` instead, or ask staff to turn you off.',
+          9000
+        );
+      }
+      if (parsed.targetUserId && parsed.targetUserId !== message.author.id && !staff) {
+        return sendTempQuickReply(message, '🔒 Only **staff** can change another sub-seller’s status.', 8000);
+      }
+      const targetId = parsed.targetUserId || message.author.id;
+      let targetName = message.author.username;
+      if (parsed.targetUserId && parsed.targetUserId !== message.author.id) {
+        const mentioned = message.mentions.users.get(targetId);
+        targetName = (mentioned && mentioned.username) || (data.subSellerBalances?.[targetId]?.username) || 'SubSeller';
+      }
+      setSubSellerStatus(targetId, targetName, parsed.status, '');
+      postStockBoard().catch(() => {});
+      refreshSubSellerRoster().catch(() => {});
+      message.react('✅').catch(() => {});
+      const badge = parsed.status === 'ready' ? '🟢 Ready' : parsed.status === 'busy' ? '🟡 Busy' : '🌙 Offline';
+      return sendTempQuickReply(message, `✅ **${targetName}** status is now **${badge}**.`);
+    }
+
+    if (parsed.kind === 'check_stock') {
+      const stk = (data.subSellerBalances && data.subSellerBalances[message.author.id]?.stock) || 0;
+      const st = getSubSellerStatus(message.author.id).status;
+      const badge = st === 'ready' ? '🟢 Ready' : st === 'busy' ? '🟡 Busy' : '🌙 Offline';
+      const rateInfo = getSubSellerCustomerRate(message.author.id);
+      const rateTxt =
+        rateInfo.supplierRate != null
+          ? `${CURRENCY}${rateInfo.supplierRate}/100 (Buyers: ${CURRENCY}${rateInfo.customerRate}/100)`
+          : 'Not set';
+      return sendTempQuickReply(
+        message,
+        `📦 **${message.author.username}:** \`${stk.toLocaleString()} R$\` • Rate: **${rateTxt}** • Status: **${badge}**`,
+        15000
+      );
+    }
+
+    if (parsed.kind === 'check_payout') {
+      const ledger = getSubSellerLedger(message.author.id);
+      const row = ledger.sellers && ledger.sellers[0];
+      if (!row || row.unsettledOrders === 0) {
+        return sendTempQuickReply(message, `💸 **${message.author.username}:** No unpaid payouts right now.`, 15000);
+      }
+      return sendTempQuickReply(
+        message,
+        `💸 **${message.author.username}** unpaid payout: **${formatPeso(row.unsettledPayout)}** across **${row.unsettledOrders}** order(s) (${row.unsettledRobux.toLocaleString()} R$).`,
+        15000
+      );
+    }
+  } catch (err) {
+    console.error('[subseller] Quick-update chat error:', err.message || err);
+  }
+});
 
 module.exports = { commands, handle, forwardTicketToSubSeller, forwardSubSellerPlan, cancelPendingSubSellerCards, refreshSubSellerRoster };

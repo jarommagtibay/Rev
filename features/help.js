@@ -596,14 +596,24 @@ function buildSubSellerHelpPayload(user, member, topic = 'quickstart') {
             `**3.** When pinged in ${subChan}, tap **Claim** *(or **Claim Partial** for big orders)* → **Copy Info** → send the Robux.\n` +
             `**4.** Tap **Sent** *(or **Send My Split**)* and upload proof — your stock deducts & your payout logs automatically!`
         )
-        .addFields({
-          name: '⌨️  Handy Commands (Optional — buttons below do it faster!)',
-          value:
-            '• `/mystock view|set|add|remove` — Manage your Robux stock\n' +
-            '• `/subduty ready|busy|offline` — Set availability status\n' +
-            '• `/mypayout` — View pending payout earnings & settled slips\n' +
-            `• \`/${SUBSELLER_HELP_CMD}\` — Re-open this hub anytime`,
-        })
+        .addFields(
+          {
+            name: '💬  Zero-Command Quick Updates (Type in Sub-Seller Channel!)',
+            value:
+              '• `500 @ 40` — Set stock to **500 R$** & your rate to **₱40/100** *(buyers pay ₱42)*\n' +
+              '• `+300` or `-200` — Add or subtract Robux from your stock\n' +
+              '• `stock 500` or `500 r$` — Set exact stock • `@40` — Set rate only\n' +
+              '• `ready` / `busy` — Switch status • `mystock` / `mypayout` — Quick check',
+          },
+          {
+            name: '⌨️  Handy Commands (Optional — buttons below do it faster!)',
+            value:
+              '• `/mystock view|set|add|remove|rate` — Manage your Robux stock & rate\n' +
+              '• `/subduty ready|busy` — Set availability status *(staff controls offline)*\n' +
+              '• `/mypayout` — View pending payout earnings & settled slips\n' +
+              `• \`/${SUBSELLER_HELP_CMD}\` — Re-open this hub anytime`,
+          }
+        )
         .setFooter({ text: 'Use the dropdown for detailed guides, or tap a quick button below!' });
       break;
   }
