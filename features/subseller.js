@@ -1033,6 +1033,52 @@ async function forwardSubSellerPlan(channel, forwardedByUser) {
   return { records, firstUrl };
 }
 
+// Cancels any pending/claimed (not yet completed) sub-seller dispatch cards for a ticket
+// when staff reassigns the order to a different sub-seller or switches back to Shop Stock.
+async function cancelPendingSubSellerCards(ticketChannelId, reason = 'Reassigned by staff', staffUser = null) {
+  if (!ticketChannelId || !data.subSellerOrders || typeof data.subSellerOrders !== 'object') {
+    return { cancelledCount: 0 };
+  }
+  let cancelledCount = 0;
+  for (const rec of Object.values(data.subSellerOrders)) {
+    if (!rec || rec.ticketChannelId !== ticketChannelId) continue;
+    if (rec.status === 'completed' || rec.status === 'cancelled') continue;
+
+    rec.status = 'cancelled';
+    rec.cancelledAt = Date.now();
+    rec.cancelledBy = staffUser ? staffUser.username : 'Staff';
+    rec.cancelReason = reason;
+    cancelledCount += 1;
+
+    if (rec.channelId && rec.messageId) {
+      try {
+        const ch = await client.channels.fetch(rec.channelId).catch(() => null);
+        if (ch) {
+          const msg = await ch.messages.fetch(rec.messageId).catch(() => null);
+          if (msg && msg.embeds && msg.embeds.length > 0) {
+            const updatedEmbed = EmbedBuilder.from(msg.embeds[0])
+              .setColor(0x6e7681)
+              .setTitle(`❌  Order Reassigned / Cancelled (#${rec.orderId || 'ORDER'})`)
+              .setFooter({
+                text: `${reason}${staffUser ? ` by ${staffUser.username}` : ''} • Do not send`,
+              })
+              .setTimestamp();
+            await msg.edit({
+              content: `~~${msg.content || ''}~~\n❌ **Cancelled:** ${reason}${staffUser ? ` by ${staffUser}` : ''}. Do **not** deliver this order.`.trim(),
+              embeds: [updatedEmbed],
+              components: [],
+            }).catch(() => {});
+          }
+        }
+      } catch {
+        // ignore if message was already deleted
+      }
+    }
+  }
+  if (cancelledCount > 0) saveData();
+  return { cancelledCount };
+}
+
 async function runSubSellerCommand(interaction) {
   if (!isStaff(interaction.member)) {
     return interaction.reply({
@@ -2482,4 +2528,4 @@ async function handle(interaction) {
   return false;
 }
 
-module.exports = { commands, handle, forwardTicketToSubSeller, forwardSubSellerPlan, refreshSubSellerRoster };
+module.exports = { commands, handle, forwardTicketToSubSeller, forwardSubSellerPlan, cancelPendingSubSellerCards, refreshSubSellerRoster };
