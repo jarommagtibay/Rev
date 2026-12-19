@@ -1293,23 +1293,9 @@ async function runSubDutyCommand(interaction) {
   const sellerOpt = interaction.options.getUser('seller');
   const targetUser = sellerOpt || interaction.user;
 
-  if (sub === 'offline' && !staffUser) {
-    return interaction.reply({
-      content: 'Only staff can turn a sub-seller **Offline**. Use `/subduty busy` if you are slow, or ask staff to turn you offline.',
-      flags: EPHEMERAL,
-    });
-  }
-
   if (sellerOpt && sellerOpt.id !== interaction.user.id && !staffUser) {
     return interaction.reply({
       content: 'Only staff can change another sub-seller’s availability status.',
-      flags: EPHEMERAL,
-    });
-  }
-
-  if (!staffUser && getSubSellerStatus(interaction.user.id).status === 'offline') {
-    return interaction.reply({
-      content: '🌙 Your status was set to **Offline** by staff. Please ask staff to run `/subduty ready` when you are back!',
       flags: EPHEMERAL,
     });
   }
@@ -1324,7 +1310,7 @@ async function runSubDutyCommand(interaction) {
   const whoText = targetUser.id === interaction.user.id ? 'Your' : `${targetUser}'s`;
   const boardNote =
     sub === 'offline'
-      ? '\n*(Hidden from public Stock Board, buyer dropdown, and dispatch pings until turned back on by staff.)*'
+      ? '\n*(Hidden from public Stock Board, buyer dropdown, and dispatch pings until set back to Ready/Busy.)*'
       : '\n*(Public Stock Board & Live Roster updated.)*';
 
   return interaction.reply({
@@ -2696,13 +2682,6 @@ client.on(Events.MessageCreate, async (message) => {
     }
 
     if (parsed.kind === 'status') {
-      if (parsed.status === 'offline' && !staff) {
-        return sendTempQuickReply(
-          message,
-          '🔒 Only **staff** can turn a sub-seller **Offline**. Type `busy` instead, or ask staff to turn you off.',
-          9000
-        );
-      }
       if (parsed.targetUserId && parsed.targetUserId !== message.author.id && !staff) {
         return sendTempQuickReply(message, '🔒 Only **staff** can change another sub-seller’s status.', 8000);
       }

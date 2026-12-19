@@ -490,8 +490,8 @@ function buildSubSellerHelpPayload(user, member, topic = 'quickstart') {
             value:
               '• **`🟢 Ready`** — You get pinged first and shown to buyers.\n' +
               '• **`🟡 Busy`** — Only pinged if no `Ready` seller has enough stock.\n' +
-              '• **`🌙 Offline`** *(Staff only)* — Staff can turn any sub-seller offline (`/subduty offline @seller`) to hide their stock from buyers & pings while away.\n' +
-              '• Tap **Switch Status** below or run `/subduty ready|busy [note]`.',
+              '• **`🌙 Offline`** — Hides your stock from buyers & pings while away *(staff can also turn any seller offline with `/subduty offline @seller` if they forget)*.\n' +
+              '• Tap **Switch Status** below or run `/subduty ready|busy|offline [note]`.',
           }
         )
         .setFooter({ text: 'Tip: Use the buttons below so you never have to type commands!' });
@@ -603,13 +603,13 @@ function buildSubSellerHelpPayload(user, member, topic = 'quickstart') {
               '• `500 @ 40` — Set stock to **500 R$** & your rate to **₱40/100** *(buyers pay ₱42)*\n' +
               '• `+300` or `-200` — Add or subtract Robux from your stock\n' +
               '• `stock 500` or `500 r$` — Set exact stock • `@40` — Set rate only\n' +
-              '• `ready` / `busy` — Switch status • `mystock` / `mypayout` — Quick check',
+              '• `ready` / `busy` / `offline` — Switch status • `mystock` / `mypayout` — Quick check',
           },
           {
             name: '⌨️  Handy Commands (Optional — buttons below do it faster!)',
             value:
               '• `/mystock view|set|add|remove|rate` — Manage your Robux stock & rate\n' +
-              '• `/subduty ready|busy` — Set availability status *(staff controls offline)*\n' +
+              '• `/subduty ready|busy|offline` — Set availability status\n' +
               '• `/mypayout` — View pending payout earnings & settled slips\n' +
               `• \`/${SUBSELLER_HELP_CMD}\` — Re-open this hub anytime`,
           }
@@ -827,14 +827,7 @@ async function handle(interaction) {
       const staffUser = isStaff(interaction.member);
       const topic = interaction.customId.split(':')[1] || 'quickstart';
       const cur = getSubSellerStatus(interaction.user.id).status;
-      if (!staffUser && cur === 'offline') {
-        await interaction.reply({
-          content: '🌙 Your status is currently **Offline** (set by staff). Ask staff to turn you back online with `/subduty ready`.',
-          flags: EPHEMERAL,
-        });
-        return true;
-      }
-      const order = staffUser ? ['ready', 'busy', 'offline'] : ['ready', 'busy'];
+      const order = ['ready', 'busy', 'offline'];
       const next = order[(order.indexOf(cur) + 1) % order.length];
       setSubSellerStatus(interaction.user.id, interaction.user.username, next, '');
       try {
