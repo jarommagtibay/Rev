@@ -83,6 +83,43 @@ client.once(Events.ClientReady, async (c) => {
     data.queue = data.queue.filter((e) => channels.has(e.channelId));
     saveData();
     await refreshQueue(guild);
+
+    // Startup crash-recovery: resume any paid sub-seller orders whose dispatch was interrupted by a crash/restart
+    const pendingDispatches = data.queue.filter(
+      (e) =>
+        e &&
+        e.paidAt &&
+        e.isSubSeller &&
+        !e.onHold &&
+        !e.subSellerSent &&
+        !e.subSellerRecordId &&
+        !e._subSellerPlanDispatched &&
+        e.channelId
+    );
+    if (pendingDispatches.length > 0) {
+      const { forwardSubSellerPlan, forwardTicketToSubSeller } = require('./features/subseller');
+      for (const entry of pendingDispatches) {
+        try {
+          const ch = channels.get(entry.channelId) || (await guild.channels.fetch(entry.channelId).catch(() => null));
+          if (!ch) continue;
+          if (Array.isArray(entry.subSellerPlan) && entry.subSellerPlan.length > 0) {
+            const res = await forwardSubSellerPlan(ch, client.user);
+            if (res && !res.error && res.records && res.records.length > 0) {
+              entry._subSellerPlanDispatched = true;
+              saveData();
+              console.log(`[recovery] Resumed sub-seller plan dispatch for #${entry.orderId || entry.channelId}`);
+            }
+          } else {
+            const res = await forwardTicketToSubSeller(ch, client.user, { useShopStock: false });
+            if (res && !res.error) {
+              console.log(`[recovery] Resumed sub-seller dispatch for #${entry.orderId || entry.channelId}`);
+            }
+          }
+        } catch (recErr) {
+          console.error('[recovery] Failed to resume sub-seller dispatch:', recErr.message || recErr);
+        }
+      }
+    }
   } catch (err) {
     console.error('Could not sync queue:', err);
   }

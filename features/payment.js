@@ -66,6 +66,16 @@ async function paymentReceivedButton(interaction) {
   if (result.error) {
     return interaction.followUp({ content: result.error, flags: EPHEMERAL });
   }
+  if (result.autoForwarded && result.subSellerPlanResult) {
+    const recs = result.subSellerPlanResult.records || [];
+    const firstUrl = result.subSellerPlanResult.firstUrl || '';
+    return interaction.followUp({
+      content:
+        `✅ Payment marked as received.\nAuto-forwarded **${recs.length}** sub-seller card${recs.length === 1 ? '' : 's'}` +
+        (firstUrl ? ` to ${firstUrl}.` : '.'),
+      flags: EPHEMERAL,
+    });
+  }
   if (result.autoForwarded && result.subSellerResult) {
     const rec = result.subSellerResult.record;
     const splitInfo = rec.isSplitOrder

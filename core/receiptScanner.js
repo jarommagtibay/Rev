@@ -353,12 +353,21 @@ async function preprocessForOCR(buffer) {
 
     // Dark-mode: invert luminance + boost contrast so white-on-dark text becomes crisp black on white.
     // Light-mode small screenshots: upscale cleanly so Tesseract reads small gray reference numbers reliably.
+    // Huge phone screenshots (e.g. 1440x3200): downscale to max 1100x1800 to prevent OOM kills on low-RAM hosts.
     const isDarkMode = avgLum < 115;
-    if (!isDarkMode && img.width >= 800) return buffer;
+    const MAX_OCR_W = 1100;
+    const MAX_OCR_H = 1800;
+    const needsDownscale = img.width > MAX_OCR_W || img.height > MAX_OCR_H;
+    if (!isDarkMode && !needsDownscale && img.width >= 800) return buffer;
 
-    const scale = img.width < 800 ? Math.min(2, 950 / img.width) : 1;
-    const w = Math.round(img.width * scale);
-    const h = Math.round(img.height * scale);
+    let scale = 1;
+    if (needsDownscale) {
+      scale = Math.min(MAX_OCR_W / img.width, MAX_OCR_H / img.height);
+    } else if (img.width < 800) {
+      scale = Math.min(2, 950 / img.width);
+    }
+    const w = Math.max(64, Math.round(img.width * scale));
+    const h = Math.max(64, Math.round(img.height * scale));
     const canvas = createCanvas(w, h);
     const ctx = canvas.getContext('2d');
     ctx.drawImage(img, 0, 0, w, h);
