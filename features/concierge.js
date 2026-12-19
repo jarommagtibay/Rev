@@ -164,9 +164,30 @@ function getHistory(channelId, userId) {
   const key = `${channelId}:${userId}`;
   const now = Date.now();
   const list = (conversationHistory.get(key) || []).filter((h) => now - h.ts < 20 * 60 * 1000);
-  conversationHistory.set(key, list);
+  if (list.length === 0) {
+    conversationHistory.delete(key);
+  } else {
+    conversationHistory.set(key, list);
+  }
   return list;
 }
+
+// Periodically evict expired in-memory conversation history and cooldown entries
+const conciergeCleanupTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [k, list] of conversationHistory.entries()) {
+    const fresh = list.filter((h) => now - h.ts < 20 * 60 * 1000);
+    if (fresh.length === 0) conversationHistory.delete(k);
+    else if (fresh.length !== list.length) conversationHistory.set(k, fresh);
+  }
+  for (const [k, ts] of userCooldowns.entries()) {
+    if (now - ts > ASK_COOLDOWN_MS * 10) userCooldowns.delete(k);
+  }
+  for (const [k, ts] of ticketCooldowns.entries()) {
+    if (now - ts > TICKET_COOLDOWN_MS * 10) ticketCooldowns.delete(k);
+  }
+}, 15 * 60 * 1000);
+if (typeof conciergeCleanupTimer.unref === 'function') conciergeCleanupTimer.unref();
 
 function buildLiveShopContext() {
   const fd = data.flashDrop;

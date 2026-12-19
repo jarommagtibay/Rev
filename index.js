@@ -45,6 +45,15 @@ const features = fs
 
 const commands = features.flatMap((f) => (f.commands || []).map((c) => c.toJSON()));
 
+// O(1) slash-command routing map (commandName -> feature module)
+const commandFeatureMap = new Map();
+for (const feature of features) {
+  for (const cmd of feature.commands || []) {
+    const json = typeof cmd.toJSON === 'function' ? cmd.toJSON() : cmd;
+    if (json && json.name) commandFeatureMap.set(json.name, feature);
+  }
+}
+
 // Stop with a clear message if two commands share the same name (see commandNames in messages.js)
 const names = commands.map((c) => c.name);
 const duplicates = [...new Set(names.filter((n, i) => names.indexOf(n) !== i))];
@@ -831,6 +840,11 @@ client.on(Events.MessageCreate, async (message) => {
 // ---------- Interactions ----------
 client.on(Events.InteractionCreate, async (interaction) => {
   try {
+    // Fast O(1) path for slash commands & context menu commands
+    if (interaction.isChatInputCommand() || interaction.isContextMenuCommand() || interaction.isAutocomplete()) {
+      const targetFeature = commandFeatureMap.get(interaction.commandName);
+      if (targetFeature && (await targetFeature.handle(interaction))) return;
+    }
     for (const feature of features) {
       if (await feature.handle(interaction)) return; // first feature that claims it wins
     }

@@ -135,15 +135,19 @@ async function handle(interaction) {
       return true;
     }
 
+    const now = Date.now();
     const last = rerollCooldowns.get(ownerId) || 0;
-    if (Date.now() - last < REROLL_COOLDOWN_MS) {
+    if (now - last < REROLL_COOLDOWN_MS) {
       await interaction.reply({
         content: '⏳ Give it a few seconds before rerolling your title again!',
         flags: EPHEMERAL,
       });
       return true;
     }
-    rerollCooldowns.set(ownerId, Date.now());
+    for (const [uid, ts] of rerollCooldowns.entries()) {
+      if (now - ts >= REROLL_COOLDOWN_MS) rerollCooldowns.delete(uid);
+    }
+    rerollCooldowns.set(ownerId, now);
 
     await interaction.deferUpdate();
     const payload = await renderUserCardPayload(interaction.user, interaction.member, true);

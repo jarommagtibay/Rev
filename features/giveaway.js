@@ -79,15 +79,61 @@ const giveaways = load(); // { [giveaway message id]: giveaway }
 const ending = new Set(); // giveaways being ended right now
 const dirty = new Set(); // giveaways whose entry count needs to be refreshed
 
-function save() {
+const GIVEAWAY_SAVE_DEBOUNCE_MS = 250;
+let gwSaveTimer = null;
+let gwSaveInFlight = false;
+let gwSaveDirty = false;
+
+async function flushGiveawaysAsync() {
+  if (gwSaveInFlight) return;
+  gwSaveInFlight = true;
   const tmp = FILE + '.tmp';
   try {
-    fs.writeFileSync(tmp, JSON.stringify(giveaways, null, 2));
-    fs.renameSync(tmp, FILE);
+    while (gwSaveDirty) {
+      gwSaveDirty = false;
+      await fs.promises.writeFile(tmp, JSON.stringify(giveaways));
+      await fs.promises.rename(tmp, FILE);
+    }
   } catch (err) {
     console.error('Could not save giveaways.json:', err);
+  } finally {
+    gwSaveInFlight = false;
+    if (gwSaveDirty) scheduleGiveawaySave();
   }
 }
+
+function scheduleGiveawaySave() {
+  if (gwSaveTimer) return;
+  gwSaveTimer = setTimeout(() => {
+    gwSaveTimer = null;
+    flushGiveawaysAsync();
+  }, GIVEAWAY_SAVE_DEBOUNCE_MS);
+  if (typeof gwSaveTimer.unref === 'function') gwSaveTimer.unref();
+}
+
+function flushGiveawaysSync() {
+  if (gwSaveTimer) {
+    clearTimeout(gwSaveTimer);
+    gwSaveTimer = null;
+  }
+  if (!gwSaveDirty) return;
+  gwSaveDirty = false;
+  const tmp = FILE + '.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(giveaways));
+    fs.renameSync(tmp, FILE);
+  } catch (err) {
+    console.error('Could not flush giveaways.json on exit:', err);
+  }
+}
+
+function save() {
+  gwSaveDirty = true;
+  scheduleGiveawaySave();
+}
+
+process.once('beforeExit', flushGiveawaysSync);
+process.once('exit', flushGiveawaysSync);
 
 // ---------- Commands ----------
 const commands = [

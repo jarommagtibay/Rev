@@ -134,17 +134,73 @@ function loadData() {
 
 const data = loadData();
 
-// Writes to a temp file first, then renames it over data.json.
-// A crash in the middle of saving can no longer leave a half-written data.json.
-function saveData() {
+// Debounced async atomic save: coalesces rapid bursts of saveData() into one non-blocking write
+// to a temp file + atomic rename, preventing event-loop stalls as data.json grows.
+// Pending writes are flushed synchronously on process shutdown so no data is ever lost.
+const SAVE_DEBOUNCE_MS = 250;
+let saveTimer = null;
+let saveInFlight = false;
+let saveDirty = false;
+
+async function flushDataAsync() {
+  if (saveInFlight) return;
+  saveInFlight = true;
   try {
-    // Compact JSON avoids multi-megabyte pretty-printed arrays when embeddings/receipts grow
+    while (saveDirty) {
+      saveDirty = false;
+      const payload = JSON.stringify(data);
+      await fs.promises.writeFile(TEMP_FILE, payload);
+      await fs.promises.rename(TEMP_FILE, DATA_FILE);
+    }
+  } catch (err) {
+    console.error('Could not save data.json:', err);
+  } finally {
+    saveInFlight = false;
+    if (saveDirty) {
+      scheduleAsyncSave();
+    }
+  }
+}
+
+function scheduleAsyncSave() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    flushDataAsync();
+  }, SAVE_DEBOUNCE_MS);
+  if (typeof saveTimer.unref === 'function') saveTimer.unref();
+}
+
+function flushDataSync() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (!saveDirty) return;
+  saveDirty = false;
+  try {
     fs.writeFileSync(TEMP_FILE, JSON.stringify(data));
     fs.renameSync(TEMP_FILE, DATA_FILE);
   } catch (err) {
-    console.error('Could not save data.json:', err);
+    console.error('Could not flush data.json on exit:', err);
   }
 }
+
+function saveData() {
+  saveDirty = true;
+  scheduleAsyncSave();
+}
+
+process.once('beforeExit', flushDataSync);
+process.once('exit', flushDataSync);
+process.once('SIGINT', () => {
+  flushDataSync();
+  process.exit(0);
+});
+process.once('SIGTERM', () => {
+  flushDataSync();
+  process.exit(0);
+});
 
 // Reconciles and syncs staff completed counts from historical ordersLog
 function syncStaffStats() {

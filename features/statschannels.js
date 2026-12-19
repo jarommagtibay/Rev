@@ -240,6 +240,11 @@ async function refreshStatChannels({ force = false } = {}) {
   }
 
   syncing = true;
+  // Prune expired rename cooldown timestamps
+  const pruneNow = Date.now();
+  for (const [id, ts] of lastRenamedAt.entries()) {
+    if (pruneNow - ts >= MIN_RENAME_INTERVAL_MS * 2) lastRenamedAt.delete(id);
+  }
   let updated = 0;
   let deferred = 0;
   let created = 0;

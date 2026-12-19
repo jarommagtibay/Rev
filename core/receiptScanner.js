@@ -383,6 +383,68 @@ async function preprocessForOCR(buffer) {
   }
 }
 
+// Persistent lazy-loaded Tesseract OCR worker with idle auto-termination.
+// Reusing one WASM worker avoids re-initializing Tesseract & reloading eng.traineddata
+// on every receipt screenshot, while auto-terminating after 10 minutes idle frees RAM.
+const OCR_WORKER_IDLE_MS = 10 * 60 * 1000;
+let ocrWorker = null;
+let ocrWorkerPromise = null;
+let ocrIdleTimer = null;
+let ocrQueue = Promise.resolve();
+
+function scheduleOcrIdleCleanup() {
+  if (ocrIdleTimer) clearTimeout(ocrIdleTimer);
+  ocrIdleTimer = setTimeout(async () => {
+    ocrIdleTimer = null;
+    const worker = ocrWorker;
+    ocrWorker = null;
+    ocrWorkerPromise = null;
+    if (worker) {
+      try {
+        await worker.terminate();
+      } catch {
+        // ignore termination errors on idle cleanup
+      }
+    }
+  }, OCR_WORKER_IDLE_MS);
+  if (typeof ocrIdleTimer.unref === 'function') ocrIdleTimer.unref();
+}
+
+async function getOcrWorker() {
+  if (ocrWorker) return ocrWorker;
+  if (!ocrWorkerPromise) {
+    ocrWorkerPromise = (async () => {
+      const worker = await Tesseract.createWorker('eng', 1, {
+        errorHandler: () => {},
+      });
+      ocrWorker = worker;
+      return worker;
+    })().catch((err) => {
+      ocrWorkerPromise = null;
+      ocrWorker = null;
+      throw err;
+    });
+  }
+  return ocrWorkerPromise;
+}
+
+async function resetOcrWorker() {
+  if (ocrIdleTimer) {
+    clearTimeout(ocrIdleTimer);
+    ocrIdleTimer = null;
+  }
+  const worker = ocrWorker;
+  ocrWorker = null;
+  ocrWorkerPromise = null;
+  if (worker) {
+    try {
+      await worker.terminate();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 /**
  * Scans an image buffer using Tesseract OCR if available.
  * @param {Buffer} buffer
@@ -392,12 +454,36 @@ async function scanReceiptImage(buffer) {
   if (!Tesseract || !buffer) return null;
   try {
     const processed = await preprocessForOCR(buffer);
-    const {
-      data: { text },
-    } = await Tesseract.recognize(processed, 'eng', {
-      errorHandler: () => {},
+
+    if (typeof Tesseract.createWorker !== 'function') {
+      const {
+        data: { text },
+      } = await Tesseract.recognize(processed, 'eng', {
+        errorHandler: () => {},
+      });
+      return text || null;
+    }
+
+    // Serialize recognize calls through the single shared worker
+    const run = ocrQueue.then(async () => {
+      if (ocrIdleTimer) {
+        clearTimeout(ocrIdleTimer);
+        ocrIdleTimer = null;
+      }
+      try {
+        const worker = await getOcrWorker();
+        const {
+          data: { text },
+        } = await worker.recognize(processed);
+        scheduleOcrIdleCleanup();
+        return text || null;
+      } catch (err) {
+        await resetOcrWorker();
+        throw err;
+      }
     });
-    return text || null;
+    ocrQueue = run.catch(() => {});
+    return await run;
   } catch (err) {
     console.warn('Receipt OCR processing notice:', err.message || err);
     return null;
