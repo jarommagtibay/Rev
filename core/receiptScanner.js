@@ -1,25 +1,64 @@
 // GCash & Maya Receipt Scanner & Reference Number Extractor
 // Extracts Reference Numbers and Amounts from payment screenshots using OCR & smart regex,
-// with AI Vision fallback (Gemini / OpenAI) when OCR confidence is low.
+// with AI Vision (Gemini / OpenAI) prioritized on low-RAM hosts to avoid 150MB+ WASM spikes.
+const fs = require('fs');
+const os = require('os');
 const { VISION_MODE, PAYEES } = require('../config');
 const { isVisionAvailable, analyzeReceiptWithVision } = require('./receiptVision');
 const { shouldEscalateProviderToVision } = require('./data');
 
-let Tesseract = null;
-try {
-  Tesseract = require('tesseract.js');
-} catch {
-  // tesseract.js not yet installed, fallback regex is used on text captions
+// Detect low-RAM containers (e.g. 256MB-512MB Pterodactyl/Bot-Hosting.net pods)
+function detectLowRamMode() {
+  const envFlag = String(process.env.LOW_RAM_MODE || '').trim().toLowerCase();
+  if (envFlag === 'true' || envFlag === '1') return true;
+  if (envFlag === 'false' || envFlag === '0') return false;
+  const THRESHOLD = 512 * 1024 * 1024;
+  for (const p of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+    try {
+      const raw = fs.readFileSync(p, 'utf8').trim();
+      if (raw && raw !== 'max') {
+        const bytes = Number(raw);
+        if (Number.isFinite(bytes) && bytes > 0 && bytes <= THRESHOLD) return true;
+      }
+    } catch {
+      // not on Linux cgroup or unreadable
+    }
+  }
+  try {
+    if (os.totalmem() <= THRESHOLD) return true;
+  } catch {}
+  return false;
 }
 
-let createCanvas = null;
-let loadImage = null;
-try {
-  const canvasPkg = require('@napi-rs/canvas');
-  createCanvas = canvasPkg.createCanvas;
-  loadImage = canvasPkg.loadImage;
-} catch {
-  // @napi-rs/canvas not available; skip dark-mode preprocessing
+const IS_LOW_RAM = detectLowRamMode();
+
+// Lazy loaders keep boot RAM low (~40-60MB saved) until an image is actually processed
+let _tesseractLoaded = false;
+let _Tesseract = null;
+function getTesseract() {
+  if (!_tesseractLoaded) {
+    _tesseractLoaded = true;
+    try {
+      _Tesseract = require('tesseract.js');
+    } catch {
+      _Tesseract = null;
+    }
+  }
+  return _Tesseract;
+}
+
+let _canvasLoaded = false;
+let _canvasPkg = null;
+function getCanvasPkg() {
+  if (!_canvasLoaded) {
+    _canvasLoaded = true;
+    try {
+      _canvasPkg = require('@napi-rs/canvas');
+    } catch {
+      _canvasPkg = null;
+    }
+  }
+  return _canvasPkg;
 }
 
 const NON_REF_WORDS = new Set([
@@ -333,7 +372,9 @@ function comparePaymentPrice(scannedAmount, expectedPrice) {
  * @returns {Promise<Buffer>}
  */
 async function preprocessForOCR(buffer) {
-  if (!createCanvas || !loadImage || !buffer) return buffer;
+  const canvasPkg = getCanvasPkg();
+  if (!canvasPkg || !canvasPkg.createCanvas || !canvasPkg.loadImage || !buffer) return buffer;
+  const { createCanvas, loadImage } = canvasPkg;
   try {
     const img = await loadImage(buffer);
     if (!img || !img.width || !img.height) return buffer;
@@ -353,10 +394,10 @@ async function preprocessForOCR(buffer) {
 
     // Dark-mode: invert luminance + boost contrast so white-on-dark text becomes crisp black on white.
     // Light-mode small screenshots: upscale cleanly so Tesseract reads small gray reference numbers reliably.
-    // Huge phone screenshots (e.g. 1440x3200): downscale to max 1100x1800 to prevent OOM kills on low-RAM hosts.
+    // Huge phone screenshots: downscale aggressively on low-RAM containers to prevent OOM kills.
     const isDarkMode = avgLum < 115;
-    const MAX_OCR_W = 1100;
-    const MAX_OCR_H = 1800;
+    const MAX_OCR_W = IS_LOW_RAM ? 860 : 1100;
+    const MAX_OCR_H = IS_LOW_RAM ? 1400 : 1800;
     const needsDownscale = img.width > MAX_OCR_W || img.height > MAX_OCR_H;
     if (!isDarkMode && !needsDownscale && img.width >= 800) return buffer;
 
@@ -364,7 +405,7 @@ async function preprocessForOCR(buffer) {
     if (needsDownscale) {
       scale = Math.min(MAX_OCR_W / img.width, MAX_OCR_H / img.height);
     } else if (img.width < 800) {
-      scale = Math.min(2, 950 / img.width);
+      scale = Math.min(IS_LOW_RAM ? 1.5 : 2, (IS_LOW_RAM ? 820 : 950) / img.width);
     }
     const w = Math.max(64, Math.round(img.width * scale));
     const h = Math.max(64, Math.round(img.height * scale));
@@ -392,10 +433,10 @@ async function preprocessForOCR(buffer) {
   }
 }
 
-// Persistent lazy-loaded Tesseract OCR worker with idle auto-termination.
-// Reusing one WASM worker avoids re-initializing Tesseract & reloading eng.traineddata
-// on every receipt screenshot, while auto-terminating after 10 minutes idle frees RAM.
-const OCR_WORKER_IDLE_MS = 10 * 60 * 1000;
+// Tesseract OCR worker manager:
+// On low-RAM containers (<= 512MB), terminates the WASM worker immediately after each scan so it
+// never parks ~150MB in RAM. On larger hosts, reuses the worker with a 3-minute idle timeout.
+const OCR_WORKER_IDLE_MS = IS_LOW_RAM ? 0 : 3 * 60 * 1000;
 let ocrWorker = null;
 let ocrWorkerPromise = null;
 let ocrIdleTimer = null;
@@ -403,23 +444,20 @@ let ocrQueue = Promise.resolve();
 
 function scheduleOcrIdleCleanup() {
   if (ocrIdleTimer) clearTimeout(ocrIdleTimer);
+  if (OCR_WORKER_IDLE_MS <= 0) {
+    resetOcrWorker().catch(() => {});
+    return;
+  }
   ocrIdleTimer = setTimeout(async () => {
     ocrIdleTimer = null;
-    const worker = ocrWorker;
-    ocrWorker = null;
-    ocrWorkerPromise = null;
-    if (worker) {
-      try {
-        await worker.terminate();
-      } catch {
-        // ignore termination errors on idle cleanup
-      }
-    }
+    await resetOcrWorker();
   }, OCR_WORKER_IDLE_MS);
   if (typeof ocrIdleTimer.unref === 'function') ocrIdleTimer.unref();
 }
 
 async function getOcrWorker() {
+  const Tesseract = getTesseract();
+  if (!Tesseract) return null;
   if (ocrWorker) return ocrWorker;
   if (!ocrWorkerPromise) {
     ocrWorkerPromise = (async () => {
@@ -460,6 +498,7 @@ async function resetOcrWorker() {
  * @returns {Promise<string|null>}
  */
 async function scanReceiptImage(buffer) {
+  const Tesseract = getTesseract();
   if (!Tesseract || !buffer) return null;
   try {
     const processed = await preprocessForOCR(buffer);
@@ -481,10 +520,15 @@ async function scanReceiptImage(buffer) {
       }
       try {
         const worker = await getOcrWorker();
+        if (!worker) return null;
         const {
           data: { text },
         } = await worker.recognize(processed);
-        scheduleOcrIdleCleanup();
+        if (IS_LOW_RAM) {
+          await resetOcrWorker();
+        } else {
+          scheduleOcrIdleCleanup();
+        }
         return text || null;
       } catch (err) {
         await resetOcrWorker();
@@ -666,7 +710,38 @@ function checkIsReceipt(rawText, refNo, amount, attachmentName = '', messageCont
  */
 async function extractReceiptDetails(imageBuffer, fallbackText = '', attachmentName = '', mimeType = 'image/png') {
   let rawText = fallbackText || '';
-  const ocrAvailable = Boolean(Tesseract);
+  const visionAvailable = isVisionAvailable();
+  const preferVisionFirst = Boolean(imageBuffer && visionAvailable && (VISION_MODE === 'always' || IS_LOW_RAM));
+
+  // Vision-first path (0MB local WASM RAM): avoids OOM kills on 256MB-512MB hosts when AI Vision is configured
+  if (preferVisionFirst) {
+    const vision = await analyzeReceiptWithVision(imageBuffer, mimeType);
+    if (vision) {
+      let refNo = (vision.refNo && normalizeRefNumber(vision.refNo)) ? vision.refNo : findReferenceNumber(rawText);
+      const fallbackAmt = parseAmountDetails(rawText);
+      const amountValue = vision.amountValue || fallbackAmt.value || null;
+      const amount = vision.amountFormatted || fallbackAmt.formatted || null;
+      const isReceipt = Boolean(vision.isReceipt) || checkIsReceipt(rawText, refNo, amount, attachmentName, fallbackText);
+      const isFailed = Boolean(vision.isFailed) || checkIsFailedTransaction(rawText);
+      const provider = vision.provider || detectProvider(rawText);
+      return {
+        refNo,
+        amount,
+        amountValue,
+        rawText,
+        ocrAvailable: true,
+        isReceipt,
+        isFailed,
+        provider,
+        recipientName: vision.recipientName || null,
+        dateTime: vision.dateTime || null,
+        visualTamperFlags: Array.isArray(vision.visualTamperFlags) ? vision.visualTamperFlags : [],
+        parsedBy: 'AI Vision',
+      };
+    }
+  }
+
+  const ocrAvailable = Boolean(getTesseract());
 
   if (imageBuffer && ocrAvailable) {
     const ocrText = await scanReceiptImage(imageBuffer);
@@ -691,7 +766,7 @@ async function extractReceiptDetails(imageBuffer, fallbackText = '', attachmentN
   // provider has a history of OCR corrections, or VISION_MODE=always
   const lowConfidence = !amountValue || !refNo || !isReceipt || rawText.trim().length < 35;
   const adaptiveEscalate = shouldEscalateProviderToVision(provider);
-  if (imageBuffer && isVisionAvailable() && (VISION_MODE === 'always' || lowConfidence || adaptiveEscalate)) {
+  if (!preferVisionFirst && imageBuffer && visionAvailable && (VISION_MODE === 'always' || lowConfidence || adaptiveEscalate)) {
     const vision = await analyzeReceiptWithVision(imageBuffer, mimeType);
     if (vision) {
       parsedBy = ocrAvailable ? 'OCR + AI Vision' : 'AI Vision';

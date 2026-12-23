@@ -3,14 +3,19 @@ const crypto = require('crypto');
 const { AttachmentBuilder, EmbedBuilder } = require('discord.js');
 const { COLOR, CURRENCY } = require('../config');
 
-let createCanvas = null;
-let loadImage = null;
-try {
-  const canvasPkg = require('@napi-rs/canvas');
-  createCanvas = canvasPkg.createCanvas;
-  loadImage = canvasPkg.loadImage;
-} catch {
-  // @napi-rs/canvas not installed, fallback to Embed
+// Lazy-load @napi-rs/canvas so native Skia bindings are only loaded into RAM when a card is drawn
+let _canvasLoaded = false;
+let _canvasPkg = null;
+function getCanvasPkg() {
+  if (!_canvasLoaded) {
+    _canvasLoaded = true;
+    try {
+      _canvasPkg = require('@napi-rs/canvas');
+    } catch {
+      _canvasPkg = null;
+    }
+  }
+  return _canvasPkg;
 }
 
 function roundRect(ctx, x, y, width, height, radius) {
@@ -65,9 +70,10 @@ function wrapText(ctx, text, maxWidth, maxLines = 3) {
 }
 
 async function drawCircleAvatar(ctx, url, cx, cy, radius, borderColor, lineWidth = 3) {
-  if (!loadImage || !url) return false;
+  const canvasPkg = getCanvasPkg();
+  if (!canvasPkg || !canvasPkg.loadImage || !url) return false;
   try {
-    const img = await loadImage(url);
+    const img = await canvasPkg.loadImage(url);
     ctx.save();
     ctx.beginPath();
     ctx.arc(cx, cy, radius, 0, Math.PI * 2);
@@ -116,7 +122,9 @@ async function generateVipBuyerCard({
     .slice(0, 6)
     .toUpperCase();
 
-  if (createCanvas) {
+  const canvasPkg = getCanvasPkg();
+  if (canvasPkg && canvasPkg.createCanvas) {
+    const { createCanvas, loadImage } = canvasPkg;
     try {
       const W = 860;
       const H = 480;
@@ -393,7 +401,9 @@ async function generateVouchSpotlightCard({
   const cleanOrderId = String(orderId || 'REV-XXXX').replace(/[`#]/g, '');
   const cleanRating = Math.min(5, Math.max(1, Number(rating) || 5));
 
-  if (createCanvas) {
+  const canvasPkg = getCanvasPkg();
+  if (canvasPkg && canvasPkg.createCanvas) {
+    const { createCanvas, loadImage } = canvasPkg;
     try {
       const W = 820;
       const H = 360;

@@ -8,7 +8,7 @@
     "node": ">=20.6.0"
   },
   "scripts": {
-    "start": "node --env-file=.env index.js"
+    "start": "node --max-old-space-size=160 --env-file=.env index.js"
   },
   "dependencies": {
     "discord.js": "^14.22.0",

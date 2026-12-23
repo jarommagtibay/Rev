@@ -2,14 +2,19 @@
 // Uses binary metadata/software signature scanning + Error Level Analysis (ELA) via @napi-rs/canvas.
 const { AttachmentBuilder } = require('discord.js');
 
-let createCanvas = null;
-let loadImage = null;
-try {
-  const canvasPkg = require('@napi-rs/canvas');
-  createCanvas = canvasPkg.createCanvas;
-  loadImage = canvasPkg.loadImage;
-} catch {
-  // @napi-rs/canvas not available; metadata checks still run
+// Lazy-load @napi-rs/canvas so native Skia bindings are only loaded when receipt forensics runs
+let _canvasLoaded = false;
+let _canvasPkg = null;
+function getCanvasPkg() {
+  if (!_canvasLoaded) {
+    _canvasLoaded = true;
+    try {
+      _canvasPkg = require('@napi-rs/canvas');
+    } catch {
+      _canvasPkg = null;
+    }
+  }
+  return _canvasPkg;
 }
 
 // Software signatures that strongly indicate manual image editing rather than a native phone screenshot
@@ -85,14 +90,16 @@ function scanImageMetadata(buffer) {
  * @returns {Promise<{ spikeRatio: number, hotBlockPct: number, maxBlockErr: number, medianBlockErr: number, heatmapBuffer: Buffer|null }|null>}
  */
 async function computeELA(buffer) {
-  if (!createCanvas || !loadImage || !buffer) return null;
+  const canvasPkg = getCanvasPkg();
+  if (!canvasPkg || !canvasPkg.createCanvas || !canvasPkg.loadImage || !buffer) return null;
+  const { createCanvas, loadImage } = canvasPkg;
 
   try {
     const img = await loadImage(buffer);
     if (!img || !img.width || !img.height) return null;
 
-    // Scale down to max 560px wide for fast block analysis
-    const scale = Math.min(1, 560 / img.width);
+    // Scale down to max 380px wide for fast, low-RAM block analysis (~55% less memory than 560px)
+    const scale = Math.min(1, 380 / img.width);
     const w = Math.max(32, Math.round(img.width * scale));
     const h = Math.max(32, Math.round(img.height * scale));
 
@@ -110,16 +117,10 @@ async function computeELA(buffer) {
     const recompData = recompCtx.getImageData(0, 0, w, h).data;
 
     // Compute per-pixel luminance difference + 16x16 block averages
-    // (Using luminance instead of raw RGB avoids JPEG 4:2:0 chroma subsampling false spikes on colored bank logos/buttons)
     const blockSize = 16;
     const cols = Math.floor(w / blockSize);
     const rows = Math.floor(h / blockSize);
     if (cols < 2 || rows < 2) return null;
-
-    const heatCanvas = createCanvas(w, h);
-    const heatCtx = heatCanvas.getContext('2d');
-    const heatImg = heatCtx.createImageData(w, h);
-    const heatOut = heatImg.data;
 
     const blockErrors = [];
     for (let by = 0; by < rows; by++) {
@@ -132,23 +133,13 @@ async function computeELA(buffer) {
             const lumOrig = 0.299 * origData[idx] + 0.587 * origData[idx + 1] + 0.114 * origData[idx + 2];
             const lumRecomp =
               0.299 * recompData[idx] + 0.587 * recompData[idx + 1] + 0.114 * recompData[idx + 2];
-            const err = Math.abs(lumOrig - lumRecomp);
-            sumErr += err;
+            sumErr += Math.abs(lumOrig - lumRecomp);
             count++;
-
-            // Amplify difference x12 for human-readable heatmap
-            const amp = Math.min(255, Math.round(err * 12));
-            heatOut[idx] = amp;
-            heatOut[idx + 1] = Math.round(amp * 0.25);
-            heatOut[idx + 2] = Math.max(0, 80 - amp);
-            heatOut[idx + 3] = 255;
           }
         }
         blockErrors.push(sumErr / count);
       }
     }
-
-    heatCtx.putImageData(heatImg, 0, 0);
 
     const nonFlat = blockErrors.filter((e) => e >= 0.08).sort((a, b) => a - b);
     const sorted = nonFlat.length >= 4 ? nonFlat : [...blockErrors].sort((a, b) => a - b);
@@ -163,7 +154,25 @@ async function computeELA(buffer) {
     const hotBlocks = blockErrors.filter((e) => e >= hotThreshold).length;
     const hotBlockPct = Number(((hotBlocks / blockErrors.length) * 100).toFixed(1));
 
-    const heatmapBuffer = heatCanvas.toBuffer('image/png');
+    // Only allocate a heatmap canvas & PNG buffer when the image actually looks suspicious (saves RAM on clean receipts)
+    let heatmapBuffer = null;
+    if (spikeRatio >= 2.2 || hotBlockPct >= 5) {
+      const heatCanvas = createCanvas(w, h);
+      const heatCtx = heatCanvas.getContext('2d');
+      const heatImg = heatCtx.createImageData(w, h);
+      const heatOut = heatImg.data;
+      for (let i = 0; i < origData.length; i += 4) {
+        const lumOrig = 0.299 * origData[i] + 0.587 * origData[i + 1] + 0.114 * origData[i + 2];
+        const lumRecomp = 0.299 * recompData[i] + 0.587 * recompData[i + 1] + 0.114 * recompData[i + 2];
+        const amp = Math.min(255, Math.round(Math.abs(lumOrig - lumRecomp) * 12));
+        heatOut[i] = amp;
+        heatOut[i + 1] = Math.round(amp * 0.25);
+        heatOut[i + 2] = Math.max(0, 80 - amp);
+        heatOut[i + 3] = 255;
+      }
+      heatCtx.putImageData(heatImg, 0, 0);
+      heatmapBuffer = heatCanvas.toBuffer('image/png');
+    }
 
     return {
       spikeRatio,
@@ -275,7 +284,9 @@ async function analyzeReceiptForensics(buffer, filename = 'receipt.png', visualT
  * @returns {Promise<string|null>} 16-char hex string (64 bits) or null
  */
 async function computePerceptualHash(buffer) {
-  if (!createCanvas || !loadImage || !buffer) return null;
+  const canvasPkg = getCanvasPkg();
+  if (!canvasPkg || !canvasPkg.createCanvas || !canvasPkg.loadImage || !buffer) return null;
+  const { createCanvas, loadImage } = canvasPkg;
   try {
     const img = await loadImage(buffer);
     if (!img || !img.width || !img.height) return null;

@@ -5,15 +5,19 @@ const crypto = require('crypto');
 const { AttachmentBuilder, EmbedBuilder } = require('discord.js');
 const { COLOR } = require('../config');
 
-let createCanvas = null;
-let loadImage = null;
-
-try {
-  const canvasPkg = require('@napi-rs/canvas');
-  createCanvas = canvasPkg.createCanvas;
-  loadImage = canvasPkg.loadImage;
-} catch {
-  // @napi-rs/canvas not installed yet, fallback is used
+// Lazy-load @napi-rs/canvas so Skia native bindings aren't held in RAM until a receipt is generated
+let _canvasLoaded = false;
+let _canvasPkg = null;
+function getCanvasPkg() {
+  if (!_canvasLoaded) {
+    _canvasLoaded = true;
+    try {
+      _canvasPkg = require('@napi-rs/canvas');
+    } catch {
+      _canvasPkg = null;
+    }
+  }
+  return _canvasPkg;
 }
 
 function roundRect(ctx, x, y, width, height, radius) {
@@ -85,7 +89,9 @@ async function generateReceiptCard(order) {
     .toUpperCase();
 
   // If Canvas is available, draw the graphic receipt
-  if (createCanvas) {
+  const canvasPkg = getCanvasPkg();
+  if (canvasPkg && canvasPkg.createCanvas) {
+    const { createCanvas, loadImage } = canvasPkg;
     try {
       // ── Layout constants ──
       const W = 780;
