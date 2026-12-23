@@ -188,8 +188,9 @@ async function handleCopilotAction(interaction) {
       .setLabel('Message to send in ticket')
       .setStyle(TextInputStyle.Paragraph)
       .setRequired(true)
-      .setMaxLength(1000)
-      .setValue(state.suggestedReply || '');
+      .setMaxLength(1000);
+    const replyVal = String(state.suggestedReply || '').trim().slice(0, 1000);
+    if (replyVal) input.setValue(replyVal);
     modal.addComponents(new ActionRowBuilder().addComponents(input));
     return interaction.showModal(modal);
   }

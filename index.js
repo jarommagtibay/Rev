@@ -886,7 +886,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (await feature.handle(interaction)) return; // first feature that claims it wins
     }
   } catch (err) {
-    console.error(err);
+    const tag = interaction.customId || interaction.commandName || interaction.type;
+    console.error(`[interaction error] (${tag}):`, err);
     if (interaction.isRepliable()) {
       const msg = { content: 'Something went wrong.', flags: EPHEMERAL };
       const p = interaction.deferred || interaction.replied

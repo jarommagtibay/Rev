@@ -168,6 +168,32 @@ async function sentForm(interaction) {
   );
 }
 
+// Helper: safely fetch the main order message (falls back to searching recent channel messages)
+async function fetchTicketOrderMessage(channel, entry) {
+  if (!channel || !entry) return null;
+  if (entry.messageId) {
+    const msg = await channel.messages.fetch({ message: entry.messageId, force: true }).catch(() => null);
+    if (msg && msg.embeds && msg.embeds.length > 0) return msg;
+  }
+  const recent = await channel.messages.fetch({ limit: 25 }).catch(() => null);
+  if (recent) {
+    const found = recent.find(
+      (m) =>
+        m.embeds &&
+        m.embeds.length > 0 &&
+        (m.embeds[0].data?.fields || m.embeds[0].fields || []).some(
+          (f) => f.name === 'Order ID' || f.name === 'Queue Position' || f.name === 'Robux Amount' || f.name === 'Package'
+        )
+    );
+    if (found) {
+      entry.messageId = found.id;
+      saveData();
+      return found;
+    }
+  }
+  return null;
+}
+
 // Helper: format a price difference string like " (+₱15)" or " (-₱10)" or " (Same price)"
 function formatPriceDiff(oldPrice, newPrice) {
   const diff = Math.round((Number(newPrice) - Number(oldPrice)) * 100) / 100;
@@ -180,18 +206,21 @@ function describeFulfillment(entry) {
   if (entry.type === 'game' || entry.type === 'giftcard') return 'Shop Fulfillment';
   if (Array.isArray(entry.subSellerPlan) && entry.subSellerPlan.length > 0) {
     const parts = entry.subSellerPlan.map((s) => {
+      if (!s) return 'Sub-Seller';
       const who = s.sellerId ? `<@${s.sellerId}>` : s.sellerName || 'Sub-Seller';
-      return `${who} (${s.amount.toLocaleString()} R$ @ ${CURRENCY}${s.customerRate}/100)`;
+      const amt = (Number(s.amount) || 0).toLocaleString();
+      const ratePart = s.customerRate != null ? ` @ ${CURRENCY}${s.customerRate}/100` : '';
+      return `${who} (${amt} R$${ratePart})`;
     });
-    if (entry.isSplitOrder && entry.shopAmount > 0) {
-      return `Shop (${entry.shopAmount.toLocaleString()} R$) + ${parts.join(' + ')}`;
+    if (entry.isSplitOrder && Number(entry.shopAmount) > 0) {
+      return `Shop (${(Number(entry.shopAmount) || 0).toLocaleString()} R$) + ${parts.join(' + ')}`;
     }
     return parts.join(' + ');
   }
   if (entry.isSubSeller) {
     return entry.subSellerId ? `<@${entry.subSellerId}> (Sub-Seller)` : 'Sub-Seller Stock';
   }
-  return `Shop Stock (${CURRENCY}${data.rate}/100)`;
+  return `Shop Stock (${CURRENCY}${data.rate || 0}/100)`;
 }
 
 // Helper: build the Price field string preserving promo & express notes
@@ -334,19 +363,21 @@ async function openEditNamesModal(interaction) {
     .setCustomId('edit_account_name')
     .setLabel(isRobux ? 'Account Display Name' : 'Account / In-Game Name')
     .setPlaceholder('Leave blank to keep current')
-    .setValue(String(entry.name || '').slice(0, 100))
     .setStyle(TextInputStyle.Short)
     .setRequired(false)
     .setMaxLength(100);
+  const currentNameVal = String(entry.name || '').trim().slice(0, 100);
+  if (currentNameVal) nameInput.setValue(currentNameVal);
 
   const userInput = new TextInputBuilder()
     .setCustomId('edit_account_username')
     .setLabel(isRobux ? 'Roblox Username' : 'Username / Player ID (optional)')
     .setPlaceholder('Leave blank to keep current')
-    .setValue(String(entry.username || '').slice(0, 100))
     .setStyle(TextInputStyle.Short)
     .setRequired(false)
     .setMaxLength(100);
+  const currentUserVal = String(entry.username || '').trim().slice(0, 100);
+  if (currentUserVal) userInput.setValue(currentUserVal);
 
   modal.addComponents(
     new ActionRowBuilder().addComponents(nameInput),
@@ -387,15 +418,18 @@ async function editNamesForm(interaction) {
   entry.username = nextUser;
   saveData();
 
-  const message = await interaction.channel.messages.fetch({ message: entry.messageId, force: true });
+  const message = await fetchTicketOrderMessage(interaction.channel, entry);
+  if (!message) {
+    return interaction.editReply('⚠️ Could not find the original ticket order message to update.');
+  }
   const embed = EmbedBuilder.from(message.embeds[0]);
   const fields = [...(embed.data.fields || [])];
 
   for (let i = 0; i < fields.length; i += 1) {
     const f = fields[i];
-    if (f.name === 'Account Name' || f.name === 'In-game name') {
+    if ((f.name === 'Account Name' || f.name === 'In-game name') && nextName) {
       fields[i] = { ...f, value: isRobux ? `\`\`\`\n${nextName}\n\`\`\`` : nextName };
-    } else if (f.name === 'Account Username') {
+    } else if (f.name === 'Account Username' && nextUser) {
       fields[i] = { ...f, value: isRobux ? `\`\`\`\n${nextUser}\n\`\`\`` : nextUser };
     } else if (!isRobux && nextUser && ['Recipient', 'User ID', 'Player ID', 'UID'].includes(f.name)) {
       fields[i] = { ...f, value: nextUser };
@@ -466,12 +500,12 @@ async function openEditAmountPrice(interaction) {
     }
     const menu = new StringSelectMenuBuilder()
       .setCustomId('edit_giftcard_pkg')
-      .setPlaceholder(`Current: ${entry.label}. Choose the new item`)
+      .setPlaceholder(`Current: ${String(entry.label || 'Item').slice(0, 60)}. Choose new item`.slice(0, 150))
       .addOptions(
         items.slice(0, 25).map((item) => ({
-          label: item.name.slice(0, 100),
-          description: formatPeso(item.price),
-          value: item.id,
+          label: String(item.name || 'Gift Card').slice(0, 100),
+          description: formatPeso(item.price).slice(0, 100),
+          value: String(item.id).slice(0, 100),
         }))
       );
     return interaction.update({
@@ -491,11 +525,11 @@ async function openEditAmountPrice(interaction) {
     }
     const menu = new StringSelectMenuBuilder()
       .setCustomId('edit_game_pkg')
-      .setPlaceholder(`Current: ${entry.label}. Choose the new package`)
+      .setPlaceholder(`Current: ${String(entry.label || 'Package').slice(0, 60)}. Choose new package`.slice(0, 150))
       .addOptions(
         game.packages.slice(0, 25).map((p, i) => ({
-          label: p.label,
-          description: formatPeso(p.price),
+          label: String(p.label || `Package ${i + 1}`).slice(0, 100),
+          description: formatPeso(p.price).slice(0, 100),
           value: String(i),
         }))
       );
@@ -514,16 +548,18 @@ async function openEditAmountPrice(interaction) {
   const amountInput = new TextInputBuilder()
     .setCustomId('robux_amount')
     .setLabel('New Robux amount (blank = keep current)')
-    .setPlaceholder(`Current: ${entry.amount}`)
-    .setValue(String(entry.amount || ''))
+    .setPlaceholder(`Current: ${entry.amount || 0}`.slice(0, 100))
     .setStyle(TextInputStyle.Short)
     .setRequired(false)
     .setMaxLength(10);
+  if (Number(entry.amount) > 0) {
+    amountInput.setValue(String(entry.amount).slice(0, 10));
+  }
 
   const priceInput = new TextInputBuilder()
     .setCustomId('price_amount')
-    .setLabel(`Custom price in ${CURRENCY} (blank = auto-calc)`)
-    .setPlaceholder(`Current: ${orderPriceText(entry)} • Leave blank to auto-calc`)
+    .setLabel(`Custom price (${CURRENCY}) — blank = auto`.slice(0, 45))
+    .setPlaceholder(`Current: ${orderPriceText(entry)} • Blank = auto-calc`.slice(0, 100))
     .setStyle(TextInputStyle.Short)
     .setRequired(false)
     .setMaxLength(10);
@@ -561,12 +597,14 @@ async function openEditCustomPriceModal(interaction) {
 
   const priceInput = new TextInputBuilder()
     .setCustomId('custom_price')
-    .setLabel(`New Total Price in ${CURRENCY}`)
-    .setPlaceholder(`Current: ${entry.price}`)
-    .setValue(String(entry.price || ''))
+    .setLabel(`New Total Price (${CURRENCY})`.slice(0, 45))
+    .setPlaceholder(`Current: ${entry.price || 0}`.slice(0, 100))
     .setStyle(TextInputStyle.Short)
     .setRequired(true)
     .setMaxLength(10);
+  if (Number(entry.price) > 0) {
+    priceInput.setValue(String(entry.price).slice(0, 10));
+  }
 
   const reasonInput = new TextInputBuilder()
     .setCustomId('edit_reason')
@@ -608,7 +646,10 @@ async function editPriceOnlyForm(interaction) {
 
   await interaction.deferReply({ flags: EPHEMERAL });
 
-  const message = await interaction.channel.messages.fetch({ message: entry.messageId, force: true });
+  const message = await fetchTicketOrderMessage(interaction.channel, entry);
+  if (!message) {
+    return interaction.editReply('⚠️ Could not find the original ticket order message to update.');
+  }
   const embed = EmbedBuilder.from(message.embeds[0]);
   const fields = (embed.data.fields || []).map((f) =>
     f.name === 'Price' ? { ...f, value: buildPriceFieldValue(entry, newPrice) } : f
@@ -719,8 +760,9 @@ async function openChangeSubSellerPicker(interaction) {
     const currentTag = isCurrent ? ' [Current]' : '';
     const splitNote = plan.slices.length > 1 ? ' • Auto-overflow split' : '';
 
+    const sellerLabelName = String(s.username || 'SubSeller').trim() || 'SubSeller';
     options.push({
-      label: `${dot} ${s.username}${currentTag} — ${s.available.toLocaleString()} R$ (${CURRENCY}${s.customerRate}/100)`.slice(0, 100),
+      label: `${dot} ${sellerLabelName}${currentTag} — ${s.available.toLocaleString()} R$ (${CURRENCY}${s.customerRate}/100)`.slice(0, 100),
       description: `New total: ${formatPeso(newTotal)}${formatPriceDiff(oldPrice, newTotal)}${splitNote}`.slice(0, 100),
       value: `seller:${s.userId}`,
     });
@@ -830,6 +872,7 @@ async function editPickSubSeller(interaction) {
     entry.subSellerName = null;
     entry.subSellerPlan = null;
     entry.subSellerRecordId = null;
+    entry._subSellerPlanDispatched = false;
     entry.subSellerSent = false;
   } else {
     const slices = newPlan.slices;
@@ -842,13 +885,17 @@ async function editPickSubSeller(interaction) {
     entry.subSellerName = single ? single.sellerName : null;
     entry.subSellerPlan = slices;
     entry.subSellerRecordId = null;
+    entry._subSellerPlanDispatched = false;
     entry.subSellerSent = false;
   }
   entry.price = newPrice;
   saveData();
 
   // Update ticket embed
-  const message = await interaction.channel.messages.fetch({ message: entry.messageId, force: true });
+  const message = await fetchTicketOrderMessage(interaction.channel, entry);
+  if (!message) {
+    return interaction.editReply('⚠️ Could not find the original ticket order message to update.');
+  }
   const embed = EmbedBuilder.from(message.embeds[0]);
   const alreadyPaid = isPaid(embed);
   const fields = (embed.data.fields || []).map((f) => {
@@ -890,6 +937,8 @@ async function editPickSubSeller(interaction) {
       const { forwardSubSellerPlan } = require('./subseller');
       const disp = await forwardSubSellerPlan(interaction.channel, interaction.user);
       if (disp && !disp.error) {
+        entry._subSellerPlanDispatched = true;
+        saveData();
         dispatchNote = `\n• **Auto-Dispatched:** Sent new fulfillment card(s) to the assigned sub-seller(s) immediately!`;
       }
     } catch (err) {
@@ -941,7 +990,10 @@ async function applyPackageEdit(interaction, entry, { gameName, newLabel, newPri
 
   await interaction.deferUpdate();
 
-  const message = await interaction.channel.messages.fetch({ message: entry.messageId, force: true });
+  const message = await fetchTicketOrderMessage(interaction.channel, entry);
+  if (!message) {
+    return interaction.editReply('⚠️ Could not find the original ticket order message to update.');
+  }
   const embed = EmbedBuilder.from(message.embeds[0]);
   const fields = (embed.data.fields || []).map((f) => {
     if (f.name === 'Package') return { ...f, value: newLabel };
@@ -1183,7 +1235,10 @@ async function editOrderForm(interaction) {
     }
   }
 
-  const message = await interaction.channel.messages.fetch({ message: entry.messageId, force: true });
+  const message = await fetchTicketOrderMessage(interaction.channel, entry);
+  if (!message) {
+    return interaction.editReply('⚠️ Could not find the original ticket order message to update.');
+  }
   const embed = EmbedBuilder.from(message.embeds[0]);
   const fields = (embed.data.fields || []).map((f) => {
     if (f.name === 'Robux Amount') return { ...f, value: amount.toLocaleString() };
@@ -1459,21 +1514,21 @@ async function copyInfoButton(interaction) {
   if (isRobux) {
     const nameField = fields.find((f) => f.name === 'Account Name');
     const userField = fields.find((f) => f.name === 'Account Username');
-    const name = nameField ? clean(nameField.value) : '-';
-    const username = userField ? clean(userField.value) : '-';
+    const name = (nameField ? clean(nameField.value) : '') || '-';
+    const username = (userField ? clean(userField.value) : '') || '-';
 
     const nameInput = new TextInputBuilder()
       .setCustomId('copy_name')
       .setLabel('Account Name (tap to copy)')
       .setStyle(TextInputStyle.Short)
-      .setValue(name)
+      .setValue(name.slice(0, 4000))
       .setRequired(false);
 
     const userInput = new TextInputBuilder()
       .setCustomId('copy_username')
       .setLabel('Account Username (tap to copy)')
       .setStyle(TextInputStyle.Short)
-      .setValue(username)
+      .setValue(username.slice(0, 4000))
       .setRequired(false);
 
     modal.addComponents(
@@ -1495,14 +1550,18 @@ async function copyInfoButton(interaction) {
     const detailFields = fields.filter((f) => !skip.has(f.name)).slice(0, 5); // Discord allows up to 5 inputs
 
     for (const f of detailFields) {
+      const cleanedVal = clean(f.value).slice(0, 4000) || '-';
       const input = new TextInputBuilder()
         .setCustomId(`copy_${f.name.toLowerCase().replace(/[^a-z0-9]/g, '_')}`)
         .setLabel(`${f.name} (tap to copy)`.slice(0, 45))
         .setStyle(TextInputStyle.Short)
-        .setValue(clean(f.value))
+        .setValue(cleanedVal)
         .setRequired(false);
 
       modal.addComponents(new ActionRowBuilder().addComponents(input));
+    }
+    if (detailFields.length === 0) {
+      return interaction.reply({ content: 'No copyable order details found on this ticket.', flags: EPHEMERAL });
     }
   }
 

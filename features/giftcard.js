@@ -207,8 +207,11 @@ function buildGiftCardSetupModal(existingItem = null) {
     .setMaxLength(8);
 
   if (existingItem) {
-    nameInput.setValue(String(existingItem.name || '').slice(0, 80));
-    priceInput.setValue(String(existingItem.price || ''));
+    const gcName = String(existingItem.name || '').trim().slice(0, 80);
+    if (gcName) nameInput.setValue(gcName);
+    if (existingItem.price != null && String(existingItem.price).trim()) {
+      priceInput.setValue(String(existingItem.price).slice(0, 10));
+    }
     if (existingItem.description) descInput.setValue(String(existingItem.description).slice(0, 90));
     if (existingItem.stock != null) stockInput.setValue(String(existingItem.stock));
   }
